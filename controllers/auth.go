@@ -20,7 +20,7 @@ func (c *AuthController) Post() {
 
     // The plain text still decides during PR 5's transition (models/tokenlogin.go).
     claimedUser, _ := c.GetInt64("user_id")
-    _, dbToken, ok, err := models.MatchTokenLogin(username, password, models.ClassifyTokenSource(c.Ctx.Request), models.TokenSourceTag(c.Ctx.Request), claimedUser)
+    _, dbToken, ok, err := models.MatchTokenLogin(username, password, models.ClassifyTokenSource(c.Ctx.Request), models.TokenSourceTag(c.Ctx.Request), models.AppClientTag(c.Ctx.Request.Header), claimedUser)
 
     response := &app.AuthResponse {
         Success: 0,
