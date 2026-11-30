@@ -1,0 +1,360 @@
+//go:build integration
+
+package token
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/BenMz/base_api/controllers"
+	"github.com/BenMz/base_api/models"
+	beego "github.com/beego/beego/v2/server/web"
+)
+
+// The hand-run migration's table (schoolaid-api docs/sql/app_refresh_token.sql), exactly.
+const refreshDDL = `CREATE TABLE app_refresh_token (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  family_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  user_id BIGINT NOT NULL,
+  subaccount_id BIGINT NULL,
+  device_id VARCHAR(64) NULL,
+  token_hash BINARY(32) NOT NULL,
+  created_at DATETIME NOT NULL,
+  expires_at DATETIME NOT NULL,
+  used_at DATETIME NULL,
+  replaced_by BIGINT UNSIGNED NULL,
+  next_nonce VARBINARY(16) NULL,
+  revoked_at DATETIME NULL,
+  revoked_reason VARCHAR(32) NULL,
+  PRIMARY KEY (id),
+  KEY idx_app_refresh_token_user (user_id),
+  KEY idx_app_refresh_token_subaccount (subaccount_id),
+  KEY idx_app_refresh_token_family (family_id),
+  KEY idx_app_refresh_token_expires (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+
+type refreshEnvelope struct {
+	Success int    `json:"success"`
+	Message string `json:"message"`
+	Data    *struct {
+		Token            string `json:"token"`
+		ExpireAt         int64  `json:"expire_at"`
+		RefreshToken     string `json:"refresh_token"`
+		RefreshExpiresAt int64  `json:"refresh_expires_at"`
+	} `json:"data"`
+}
+
+func refresh(t *testing.T, credential string) (int, refreshEnvelope) {
+	t.Helper()
+	form := url.Values{"refresh_token": {credential}}
+	r := httptest.NewRequest("POST", "/token/refresh", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	beego.BeeApp.Handlers.ServeHTTP(w, r)
+	var e refreshEnvelope
+	if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil {
+		t.Fatalf("POST /token/refresh: %d %q", w.Code, w.Body.String())
+	}
+	return w.Code, e
+}
+
+// claimsOf reads a JWT's payload (the signature is the route's business; this checks the claims).
+func claimsOf(t *testing.T, jwt string) map[string]interface{} {
+	t.Helper()
+	parts := strings.Split(jwt, ".")
+	if len(parts) != 3 {
+		t.Fatalf("not a JWT (%d parts)", len(parts))
+	}
+	b, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// appCredential makes a credential and names it the apps' own (appExternalUserId).
+func appCredential(t *testing.T) int64 {
+	t.Helper()
+	id, _ := credential(t, "App-pw", bcryptOf(t, "App-pw"))
+	_ = beego.AppConfig.Set("appExternalUserId", fmt.Sprint(id))
+	t.Cleanup(func() { _ = beego.AppConfig.Set("appExternalUserId", "") })
+	return id
+}
+
+func clockAt(t *testing.T, at time.Time) *time.Time {
+	t.Helper()
+	now := at
+	restore := controllers.SetRefreshNowForTest(func() time.Time { return now })
+	t.Cleanup(restore)
+	return &now
+}
+
+func TestARefreshMintsForTheCredentialsUserAndRotates(t *testing.T) {
+	appID := appCredential(t)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	first, _, err := models.IssueRefreshToken(models.RefreshSubject{UserID: 4242}, "device-a", *now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, e := refresh(t, first)
+	if code != 200 || e.Success != 1 || e.Data == nil {
+		t.Fatalf("refresh: %d %+v", code, e)
+	}
+	c := claimsOf(t, e.Data.Token)
+	if c["user_id"].(float64) != 4242 || c["kind"] != "app_user" || int64(c["eu"].(float64)) != appID {
+		t.Fatalf("claims: %v", c)
+	}
+	if _, isString := c["expire_at"].(string); !isString {
+		t.Fatalf("expire_at must stay a string (the contract): %v", c["expire_at"])
+	}
+	if e.Data.RefreshToken == first || !strings.HasPrefix(e.Data.RefreshToken, models.RefreshTokenPrefix) {
+		t.Fatal("the credential was not rotated")
+	}
+	if want := now.Add(models.RefreshLifetime).Unix(); e.Data.RefreshExpiresAt != want {
+		t.Fatalf("refresh_expires_at %d, want %d (90 days from use)", e.Data.RefreshExpiresAt, want)
+	}
+
+	// The new one works and rotates again.
+	*now = now.Add(time.Hour)
+	if code, e2 := refresh(t, e.Data.RefreshToken); code != 200 || e2.Data.RefreshToken == e.Data.RefreshToken {
+		t.Fatalf("second refresh: %d %+v", code, e2)
+	}
+}
+
+func TestParallelRefreshesWithinTheGraceGetTheSameReplacement(t *testing.T) {
+	appCredential(t)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	first, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 77}, "", *now)
+	_, a := refresh(t, first)
+	*now = now.Add(20 * time.Second)
+	code, b := refresh(t, first)
+	if code != 200 || b.Data == nil || b.Data.RefreshToken != a.Data.RefreshToken {
+		t.Fatalf("within the grace the same replacement must come back: %d %+v", code, b)
+	}
+	if !logged(t, "token refresh: grace user=77") {
+		t.Error("no grace line")
+	}
+	// The replacement still works: the family was not revoked.
+	if code, _ := refresh(t, a.Data.RefreshToken); code != 200 {
+		t.Fatalf("the replacement was revoked by a grace hit: %d", code)
+	}
+}
+
+func TestReusingAReplacedCredentialAfterTheGraceRevokesTheFamily(t *testing.T) {
+	appCredential(t)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	first, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 78}, "", *now)
+	_, a := refresh(t, first)
+	*now = now.Add(31 * time.Second)
+	if code, e := refresh(t, first); code != 401 || e.Success != 0 || e.Data != nil {
+		t.Fatalf("a reuse after the grace must be refused: %d %+v", code, e)
+	}
+	if code, _ := refresh(t, a.Data.RefreshToken); code != 401 {
+		t.Fatalf("the family's live credential must be revoked too: %d", code)
+	}
+	if !logged(t, "reason=reuse") {
+		t.Error("the family revoke was not logged with its reason")
+	}
+}
+
+func TestAPasswordChangeRevokesEveryCredential(t *testing.T) {
+	appCredential(t)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	a, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 79}, "phone", *now)
+	b, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 79}, "tablet", *now)
+	other, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 80}, "", *now)
+	if n, err := models.RevokeUserRefreshTokens(79, "password_change", *now); err != nil || n != 2 {
+		t.Fatalf("revoked %d (%v), want 2", n, err)
+	}
+	for _, c := range []string{a, b} {
+		if code, _ := refresh(t, c); code != 401 {
+			t.Errorf("a revoked credential refreshed: %d", code)
+		}
+	}
+	if code, _ := refresh(t, other); code != 200 {
+		t.Errorf("another user's credential was revoked: %d", code)
+	}
+}
+
+func TestASubaccountsPasswordChangeRevokesOnlyItsOwn(t *testing.T) {
+	appCredential(t)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	parent, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 81}, "", *now)
+	sub, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 81, SubaccountID: 9001}, "", *now)
+	if n, _ := models.RevokeSubaccountRefreshTokens(9001, "password_change", *now); n != 1 {
+		t.Fatalf("revoked %d, want 1", n)
+	}
+	if code, _ := refresh(t, sub); code != 401 {
+		t.Error("the subaccount's credential still refreshes")
+	}
+	if code, _ := refresh(t, parent); code != 200 {
+		t.Error("the parent's credential was revoked")
+	}
+}
+
+func TestAnExpiredCredentialIsRefused(t *testing.T) {
+	appCredential(t)
+	issued := time.Now().UTC().Add(-91 * 24 * time.Hour).Truncate(time.Second)
+	c, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 82}, "", issued)
+	clockAt(t, time.Now().UTC())
+	if code, _ := refresh(t, c); code != 401 {
+		t.Fatalf("an expired credential refreshed: %d", code)
+	}
+}
+
+func TestAForgedOrMalformedCredentialIsRefusedAndRevokesNothing(t *testing.T) {
+	appCredential(t)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	real, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 83}, "", *now)
+	id := strings.Split(strings.TrimPrefix(real, models.RefreshTokenPrefix), ".")[0]
+	forged := models.RefreshTokenPrefix + id + "." + base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	for _, c := range []string{"", "garbage", "rt1.", "rt1.x.y", forged, "rt1.999999999." + strings.Repeat("A", 43)} {
+		if code, e := refresh(t, c); code != 401 || e.Success != 0 {
+			t.Errorf("%q (%d chars): %d %+v", c[:min(len(c), 8)], len(c), code, e)
+		}
+	}
+	if code, _ := refresh(t, real); code != 200 {
+		t.Fatal("a forged secret for a real id revoked or spent the real credential")
+	}
+}
+
+func TestTokenMintsTheKindOfItsCredential(t *testing.T) {
+	appID, appUser := credential(t, "Kind-app", bcryptOf(t, "Kind-app"))
+	intID, intUser := credential(t, "Kind-int", bcryptOf(t, "Kind-int"))
+	_ = beego.AppConfig.Set("appExternalUserId", fmt.Sprint(appID))
+	defer beego.AppConfig.Set("appExternalUserId", "")
+	for _, c := range []struct {
+		user, pw, want string
+		eu             int64
+	}{
+		{appUser, "Kind-app", "app_user", appID},
+		{intUser, "Kind-int", "external_user", intID},
+	} {
+		e := login(t, c.user, c.pw)
+		if e.Success != 1 || e.Data == nil {
+			t.Fatalf("login %s: %+v", c.want, e)
+		}
+		claims := claimsOf(t, e.Data.Token)
+		if claims["kind"] != c.want || int64(claims["eu"].(float64)) != c.eu {
+			t.Errorf("want kind=%s eu=%d, got kind=%v eu=%v", c.want, c.eu, claims["kind"], claims["eu"])
+		}
+		if _, isString := claims["expire_at"].(string); !isString {
+			t.Error("expire_at must stay a string")
+		}
+	}
+}
+
+// probeController stands for any app route served by ApiController.
+type probeController struct{ controllers.ApiController }
+
+func (c *probeController) Get() {
+	c.Data["json"] = map[string]int{"success": 1}
+	c.ServeJSON()
+}
+
+func TestAnIntegratorTokenOnAnAppRouteIsLoggedNotRefused(t *testing.T) {
+	beego.Router("/probe/:id", &probeController{})
+	now := time.Now()
+	restore := controllers.ResetIntegratorRouteLogForTest(func() time.Time { return now })
+	defer restore()
+	_, integrator := credential(t, "Dry-pw", bcryptOf(t, "Dry-pw"))
+	appCredential(t) // a different credential is the apps'
+	tok := login(t, integrator, "Dry-pw").Data.Token
+	call := func() int {
+		r := httptest.NewRequest("GET", "/probe/5", nil)
+		r.Header.Set("Authorization", tok)
+		w := httptest.NewRecorder()
+		beego.BeeApp.Handlers.ServeHTTP(w, r)
+		return w.Code
+	}
+	for i := 0; i < 3; i++ {
+		if code := call(); code != 200 {
+			t.Fatalf("dry run: an integrator token must still be served, got %d", code)
+		}
+	}
+	if !logged(t, "integrator token on an app route (dry run): eu=") || !logged(t, "route=GET /probe/:id count=1\n") {
+		t.Fatal("the first call was not logged")
+	}
+	now = now.Add(11 * time.Minute)
+	call()
+	if !logged(t, "route=GET /probe/:id count=3\n") {
+		t.Error("after the window the line must carry the calls since the last one (2 held + this one)")
+	}
+}
+
+// Review C3: within R1's grace, after R2 was itself rotated to R3, R1 gets nothing (superseded) and
+// nothing is revoked: R3 keeps working.
+func TestALateRequestAfterTheReplacementMovedOnIsRefusedWithoutARevoke(t *testing.T) {
+	appCredential(t)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	r1, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 84}, "", *now)
+	_, a := refresh(t, r1)
+	*now = now.Add(5 * time.Second)
+	_, b := refresh(t, a.Data.RefreshToken)
+	*now = now.Add(5 * time.Second)
+	if code, e := refresh(t, r1); code != 401 || e.Data != nil {
+		t.Fatalf("R1 after R2 moved on: %d %+v", code, e)
+	}
+	if code, _ := refresh(t, b.Data.RefreshToken); code != 200 {
+		t.Fatal("a superseded late request revoked the family")
+	}
+	if !logged(t, "token refresh: superseded user=84") {
+		t.Error("no superseded line")
+	}
+}
+
+// Review (adversarial): a credential in the URL query string is not read, so it can't be pushed into
+// access logs by a client that works.
+func TestACredentialInTheQueryStringIsNotRead(t *testing.T) {
+	appCredential(t)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	c, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 85}, "", *now)
+	r := httptest.NewRequest("POST", "/token/refresh?refresh_token="+url.QueryEscape(c), nil)
+	w := httptest.NewRecorder()
+	beego.BeeApp.Handlers.ServeHTTP(w, r)
+	if w.Code != 401 {
+		t.Fatalf("a query-string credential was accepted: %d", w.Code)
+	}
+	if code, _ := refresh(t, c); code != 200 {
+		t.Fatal("the credential was spent by the query-string request")
+	}
+}
+
+// Review C1: when the apps' credential can't be read, the refresh answers 503 BEFORE rotating, so the
+// presented credential is not spent and a later retry still works.
+func TestAMissingAppCredentialAnswers503AndSpendsNothing(t *testing.T) {
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	_ = beego.AppConfig.Set("appExternalUserId", "999999999")
+	c, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 86}, "", *now)
+	if code, e := refresh(t, c); code != 503 || e.Message != "unavailable" {
+		t.Fatalf("want 503 unavailable, got %d %+v", code, e)
+	}
+	appCredential(t)
+	*now = now.Add(time.Hour)
+	if code, _ := refresh(t, c); code != 200 {
+		t.Fatalf("the credential was spent by the 503: %d", code)
+	}
+}
+
+// Review C4 / adversarial: nothing that would yield a live credential is stored, so an idle family's
+// replacement is reachable only by its holder: after the grace, presenting the replaced one revokes.
+func TestTheReplacementIsNotStoredAndStillWorksAfterAnIdleGap(t *testing.T) {
+	appCredential(t)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	c, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 87}, "", *now)
+	_, a := refresh(t, c)
+	*now = now.Add(30 * 24 * time.Hour)
+	if code, b := refresh(t, a.Data.RefreshToken); code != 200 || b.Data.RefreshToken == a.Data.RefreshToken {
+		t.Fatalf("after an idle month the replacement must still rotate: %d", code)
+	}
+}

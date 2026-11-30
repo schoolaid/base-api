@@ -26,7 +26,7 @@ import (
 	"testing"
 
 	"github.com/BenMz/base_api/models"
-	_ "github.com/BenMz/base_api/routers"
+	"github.com/BenMz/base_api/routers"
 
 	"github.com/beego/beego/v2/client/orm"
 	"github.com/beego/beego/v2/core/logs"
@@ -57,12 +57,13 @@ func TestMain(m *testing.M) {
 		fmt.Println(err)
 		os.Exit(1)
 	}
-	for _, q := range []string{"DROP TABLE IF EXISTS external_user", ddl} {
+	for _, q := range []string{"DROP TABLE IF EXISTS external_user", ddl, "DROP TABLE IF EXISTS app_refresh_token", refreshDDL} {
 		if _, err := orm.NewOrm().Raw(q).Exec(); err != nil {
 			fmt.Println(q, err)
 			os.Exit(1)
 		}
 	}
+	routers.RegisterTokenRefresh()
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
