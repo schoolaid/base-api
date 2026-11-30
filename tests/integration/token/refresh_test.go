@@ -494,7 +494,7 @@ func TestAUserIDInTheRequestIsIgnored(t *testing.T) {
 // credential of that user is revoked; other users are untouched.
 func TestARefusedSubjectGets401AndLosesEveryCredential(t *testing.T) {
 	appCredential(t)
-	controllers.RefreshSubjectCheck = func(userID, _ int64) (bool, string) { return userID != 91, "deleted" }
+	controllers.RefreshSubjectCheck = func(userID, _ int64) (bool, string, error) { return userID != 91, "deleted", nil }
 	defer func() { controllers.RefreshSubjectCheck = nil }()
 	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
 	a, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 91}, "phone", *now)
@@ -512,5 +512,41 @@ func TestARefusedSubjectGets401AndLosesEveryCredential(t *testing.T) {
 	}
 	if !logged(t, "token refresh refused: user=91 reason=deleted") {
 		t.Error("no refusal line")
+	}
+}
+
+// qa-1 (#6): the check runs BEFORE the rotation. When it can't answer (a database blip), the refresh is
+// a 503 with nothing changed: no revoke, no rotation; the same credential works once the check answers.
+func TestASubjectCheckErrorChangesNothing(t *testing.T) {
+	appCredential(t)
+	controllers.RefreshSubjectCheck = func(int64, int64) (bool, string, error) { return false, "", fmt.Errorf("db blip") }
+	defer func() { controllers.RefreshSubjectCheck = nil }()
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	c, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 93}, "", *now)
+	if code, e := refresh(t, c); code != 503 || e.Message != "unavailable" {
+		t.Fatalf("a failed check must be 503 unavailable, got %d %+v", code, e)
+	}
+	var used []struct{ N int }
+	if _, err := orm.NewOrm().Raw("SELECT COUNT(*) AS n FROM app_refresh_token WHERE user_id = 93 AND (used_at IS NOT NULL OR revoked_at IS NOT NULL)").QueryRows(&used); err != nil || used[0].N != 0 {
+		t.Fatalf("a failed check rotated or revoked something (%v)", err)
+	}
+	controllers.RefreshSubjectCheck = func(int64, int64) (bool, string, error) { return true, "", nil }
+	if code, _ := refresh(t, c); code != 200 {
+		t.Fatalf("the credential must still work once the check answers: %d", code)
+	}
+}
+
+// The check sees the credential's row before any rotation: a refused user's refresh rotates nothing.
+func TestARefusedSubjectRotatesNothing(t *testing.T) {
+	appCredential(t)
+	controllers.RefreshSubjectCheck = func(int64, int64) (bool, string, error) { return false, "inactive", nil }
+	defer func() { controllers.RefreshSubjectCheck = nil }()
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	c, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 94}, "", *now)
+	refresh(t, c)
+	var rows []struct{ N int }
+	_, _ = orm.NewOrm().Raw("SELECT COUNT(*) AS n FROM app_refresh_token WHERE user_id = 94").QueryRows(&rows)
+	if rows[0].N != 1 {
+		t.Fatalf("a refused refresh inserted a replacement: %d rows", rows[0].N)
 	}
 }

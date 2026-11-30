@@ -38,10 +38,11 @@ type RefreshResponseData struct {
 var refreshNow = time.Now
 
 // RefreshSubjectCheck, when set by the service that mounts the route (routers.RegisterTokenRefresh),
-// says whether a refreshed credential's user may still get a JWT: the service knows its own accounts
-// (deleted, switched off, an expired subaccount); this module doesn't. A user it refuses gets every
-// refresh credential revoked, and the refresh answers 401. Unset: every live credential refreshes.
-var RefreshSubjectCheck func(userID, subaccountID int64) (ok bool, reason string)
+// says whether a credential's user may still get a JWT: the service knows its own accounts (deleted,
+// switched off, an expired subaccount); this module doesn't. It runs before anything changes: refused
+// → every credential of the user revoked, 401; an error → 503, nothing revoked or rotated. Unset:
+// every live credential refreshes.
+var RefreshSubjectCheck models.SubjectCheck
 
 func (c *TokenRefreshController) Post() {
 	// ⚠️ FROM THE POST BODY ONLY. GetString also reads the URL query, and a 90-day credential in a
@@ -64,14 +65,18 @@ func (c *TokenRefreshController) Post() {
 		return
 	}
 	now := refreshNow()
-	result, err := models.RotateRefreshToken(credential, now, app.RefreshDeriveKey())
+	result, err := models.RotateRefreshToken(credential, now, app.RefreshDeriveKey(), RefreshSubjectCheck)
 	if err != nil {
 		switch {
 		case errors.Is(err, models.ErrRefreshInvalid), errors.Is(err, models.ErrRefreshRevoked),
 			errors.Is(err, models.ErrRefreshExpired), errors.Is(err, models.ErrRefreshReused),
-			errors.Is(err, models.ErrRefreshSuperseded):
+			errors.Is(err, models.ErrRefreshSuperseded), errors.Is(err, models.ErrRefreshRefused):
 			logs.Info("token refresh refused: %v", err)
 			c.Ctx.Output.SetStatus(401)
+		case errors.Is(err, models.ErrRefreshCheck):
+			// The service couldn't tell whether the user may refresh: nothing changed, try again.
+			response.Message = "unavailable"
+			c.Ctx.Output.SetStatus(503)
 		case isLockConflict(err):
 			// A deadlock victim (two refreshes of one family racing a revoke): its transaction rolled
 			// back and nothing changed, so the presented credential is untouched. 401, like any refused
@@ -84,16 +89,6 @@ func (c *TokenRefreshController) Post() {
 			c.Ctx.Output.SetStatus(503)
 		}
 		return
-	}
-	if check := RefreshSubjectCheck; check != nil {
-		if ok, reason := check(result.Subject.UserID, result.Subject.SubaccountID); !ok {
-			if _, err := models.RevokeUserRefreshTokens(result.Subject.UserID, "refused:"+reason, now); err != nil {
-				logs.Error("token refresh: refused user=%d not revoked: %v", result.Subject.UserID, err)
-			}
-			logs.Info("token refresh refused: user=%d reason=%s", result.Subject.UserID, reason)
-			c.Ctx.Output.SetStatus(401)
-			return
-		}
 	}
 	// Minting is local (HMAC with the service secret); it fails only on a broken key.
 	jwtString, exp, err := app.NewKindAuthToken(appCredential.Token, result.Subject.UserID, app.KindAppUser, appCredential.Id, now)

@@ -32,6 +32,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -56,8 +57,15 @@ var (
 	ErrRefreshRevoked    = errors.New("revoked")
 	ErrRefreshExpired    = errors.New("expired")
 	ErrRefreshReused     = errors.New("reused")
-	ErrRefreshSuperseded = errors.New("superseded") // within the grace, but the replacement moved on: no revoke
+	ErrRefreshSuperseded = errors.New("superseded")   // within the grace, but the replacement moved on: no revoke
+	ErrRefreshRefused    = errors.New("refused")      // the service's subject check refused the user: revoked
+	ErrRefreshCheck      = errors.New("check failed") // the subject check couldn't answer: nothing changed
 )
+
+// SubjectCheck is the mounting service's view of an account at every refresh: ok, or refused with a
+// reason, or err when it couldn't tell (a database blip). It runs BEFORE any lock or rotation, from the
+// credential's row: a refused user loses every credential, an error changes nothing.
+type SubjectCheck func(userID, subaccountID int64) (ok bool, reason string, err error)
 
 // RefreshSubject is who a refresh credential was issued to: the id the JWT's user_id carries, and the
 // subaccount when a subaccount logged in (0 otherwise).
@@ -139,8 +147,9 @@ func parseUTC(s string) (time.Time, bool) {
 }
 
 // RotateRefreshToken trades a credential for its replacement. deriveKey is the server's derivation key
-// (nil: no grace). A refusal is one of the Err* values.
-func RotateRefreshToken(credential string, now time.Time, deriveKey []byte) (*RefreshResult, error) {
+// (nil: no grace); check, if not nil, is asked about the credential's user before anything changes. A
+// refusal is one of the Err* values (ErrRefreshCheck wraps the check's error).
+func RotateRefreshToken(credential string, now time.Time, deriveKey []byte, check SubjectCheck) (*RefreshResult, error) {
 	id, secret, ok := parseRefreshCredential(credential)
 	if !ok {
 		return nil, ErrRefreshInvalid
@@ -155,6 +164,21 @@ func RotateRefreshToken(credential string, now time.Time, deriveKey []byte) (*Re
 	}
 	if row == nil || !hashMatches(secret, row.TokenHash) {
 		return nil, ErrRefreshInvalid
+	}
+	if check != nil && row.Revoked == 0 {
+		ok, reason, err := check(row.UserId, row.SubaccountId)
+		if err != nil {
+			logs.Error("token refresh: subject check failed user=%d: %v", row.UserId, err)
+			return nil, fmt.Errorf("%w: %v", ErrRefreshCheck, err)
+		}
+		if !ok {
+			if _, err := RevokeUserRefreshTokens(row.UserId, "refused:"+reason, now); err != nil {
+				logs.Error("token refresh: refused user=%d not revoked: %v", row.UserId, err)
+				return nil, fmt.Errorf("%w: %v", ErrRefreshCheck, err)
+			}
+			logs.Info("token refresh refused: user=%d reason=%s", row.UserId, reason)
+			return nil, ErrRefreshRefused
+		}
 	}
 	tx, err := o.Begin()
 	if err != nil {
