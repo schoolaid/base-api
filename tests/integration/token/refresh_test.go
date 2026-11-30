@@ -21,7 +21,7 @@ import (
 	beego "github.com/beego/beego/v2/server/web"
 )
 
-// The hand-run migration's table (schoolaid-api docs/sql/app_refresh_token.sql), exactly.
+// The table exactly as schoolaid-admin's migration creates it (the schema lives there).
 const refreshDDL = `CREATE TABLE app_refresh_token (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   family_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
