@@ -460,13 +460,13 @@ func TestTheLoginLineCarriesTheClaimedUserAndAKeyedSource(t *testing.T) {
 	for _, c := range []struct {
 		name, userID, xff, remote, want string
 	}{
-		{"the apps' user", "42", "198.51.100.7", "10.0.3.4:4431", " user=42 src=" + srcTag("198.51.100.7") + "\n"},
-		{"no user_id", "", "198.51.100.7", "10.0.3.4:4431", " user=0 src=" + srcTag("198.51.100.7") + "\n"},
-		{"a non-numeric user_id", "abc", "198.51.100.7", "10.0.3.4:4431", " user=0 src=" + srcTag("198.51.100.7") + "\n"},
-		{"a client-supplied hop is ignored", "7", "203.0.113.99, 198.51.100.8", "10.0.3.4:4431", " user=7 src=" + srcTag("198.51.100.8") + "\n"},
-		{"no load balancer: the peer", "7", "", "10.0.9.8:5512", " user=7 src=" + srcTag("10.0.9.8") + "\n"},
-		{"a mapped IPv4 tags as the IPv4", "7", "::ffff:198.51.100.7", "10.0.3.4:4431", " user=7 src=" + srcTag("198.51.100.7") + "\n"},
-		{"an unparseable hop", "7", "not-an-ip", "10.0.3.4:4431", " user=7 src=unknown\n"},
+		{"the apps' user", "42", "198.51.100.7", "10.0.3.4:4431", " user=42 src=" + srcTag("198.51.100.7") + " client=pre-header\n"},
+		{"no user_id", "", "198.51.100.7", "10.0.3.4:4431", " user=0 src=" + srcTag("198.51.100.7") + " client=pre-header\n"},
+		{"a non-numeric user_id", "abc", "198.51.100.7", "10.0.3.4:4431", " user=0 src=" + srcTag("198.51.100.7") + " client=pre-header\n"},
+		{"a client-supplied hop is ignored", "7", "203.0.113.99, 198.51.100.8", "10.0.3.4:4431", " user=7 src=" + srcTag("198.51.100.8") + " client=pre-header\n"},
+		{"no load balancer: the peer", "7", "", "10.0.9.8:5512", " user=7 src=" + srcTag("10.0.9.8") + " client=pre-header\n"},
+		{"a mapped IPv4 tags as the IPv4", "7", "::ffff:198.51.100.7", "10.0.3.4:4431", " user=7 src=" + srcTag("198.51.100.7") + " client=pre-header\n"},
+		{"an unparseable hop", "7", "not-an-ip", "10.0.3.4:4431", " user=7 src=unknown client=pre-header\n"},
 	} {
 		id, user := credential(t, "Src-pw", bcryptOf(t, "Src-pw"))
 		loginAs(t, user, "Src-pw", c.userID, c.xff, c.remote)
@@ -491,7 +491,7 @@ func TestWithoutAUsableKeyTheSourceIsUnkeyed(t *testing.T) {
 		models.ResetTokenSourcesForTest()
 		id, user := credential(t, "Unkeyed-pw", bcryptOf(t, "Unkeyed-pw"))
 		loginAs(t, user, "Unkeyed-pw", "5", "198.51.100.9", "10.0.3.4:4431")
-		if !logged(t, line(id, "exact", "yes")+" from=external user=5 src=unkeyed\n") {
+		if !logged(t, line(id, "exact", "yes")+" from=external user=5 src=unkeyed client=pre-header\n") {
 			t.Errorf("key %q (%d chars): src was not unkeyed", key, len(key))
 		}
 	}
@@ -507,5 +507,33 @@ func TestARefusedLoginCarriesNoUserLine(t *testing.T) {
 	loginAs(t, user, "Wrong-pw", "9191", "198.51.100.7", "10.0.3.4:4431")
 	if logged(t, " user=9191 ") {
 		t.Error("a refused login logged a claimed user")
+	}
+}
+
+// The X-App-* headers every app sends from the release after 2026-11-30 end the login line as
+// client=platform/flavor/version+build; a login without them says client=pre-header.
+func TestTheLoginLineSaysWhichAppBuild(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		headers map[string]string
+		want    string
+	}{
+		{"an Android build", map[string]string{"X-App-Platform": "android", "X-App-Flavor": "general", "X-App-Version": "1.6.98", "X-App-Build": "4123"}, " client=android/general/1.6.98+4123\n"},
+		{"an iOS build, lower-case names", map[string]string{"x-app-platform": "ios", "x-app-flavor": "SchoolAid", "x-app-version": "3.2.1", "x-app-build": "877"}, " client=ios/SchoolAid/3.2.1+877\n"},
+		{"an old app", nil, " client=pre-header\n"},
+		{"a forged value stays one field", map[string]string{"X-App-Platform": "ios\nsrc=forged", "X-App-Version": "1 2"}, " client=iossrcforged/-/12+-\n"},
+	} {
+		id, user := credential(t, "Client-pw", bcryptOf(t, "Client-pw"))
+		form := url.Values{"username": {user}, "password": {"Client-pw"}, "user_id": {"9"}}
+		r := httptest.NewRequest("POST", "/token", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for k, v := range c.headers {
+			r.Header.Set(k, v) // net/http canonicalizes names on the server side too
+		}
+		r.RemoteAddr = "10.0.3.4:4431"
+		beego.BeeApp.Handlers.ServeHTTP(httptest.NewRecorder(), r)
+		if !logged(t, line(id, "exact", "yes")+" from=") || !logged(t, c.want) {
+			t.Errorf("%s: no line ending %q", c.name, strings.TrimSpace(c.want))
+		}
 	}
 }
