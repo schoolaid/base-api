@@ -82,6 +82,27 @@ func TokenSourceTag(r *http.Request) string {
 	return hex.EncodeToString(m.Sum(nil))[:8]
 }
 
+// TokenSourcePrefixTag is TokenSourceTag over the address's network: an IPv4 address whole, an
+// IPv6 address by its /64 (one subscriber's network). For the per-source count in tokensessions.go;
+// the login line keeps TokenSourceTag.
+func TokenSourcePrefixTag(r *http.Request) string {
+	ip := tokenClientIP(r)
+	if ip == nil {
+		return "unknown"
+	}
+	key := tokenSourceKey()
+	if key == nil {
+		return "unkeyed"
+	}
+	network := ip.String()
+	if ip.To4() == nil {
+		network = ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(network))
+	return hex.EncodeToString(m.Sum(nil))[:8]
+}
+
 var (
 	tokenSourceKeyOnce sync.Once
 	tokenSourceKeyVal  []byte

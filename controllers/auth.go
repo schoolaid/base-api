@@ -20,7 +20,8 @@ func (c *AuthController) Post() {
 
     // The plain text still decides during PR 5's transition (models/tokenlogin.go).
     claimedUser, _ := c.GetInt64("user_id")
-    credentialID, dbToken, ok, err := models.MatchTokenLogin(username, password, models.ClassifyTokenSource(c.Ctx.Request), models.TokenSourceTag(c.Ctx.Request), models.AppClientTag(c.Ctx.Request.Header), claimedUser)
+    src, client := models.TokenSourceTag(c.Ctx.Request), models.AppClientTag(c.Ctx.Request.Header)
+    credentialID, dbToken, ok, err := models.MatchTokenLogin(username, password, models.ClassifyTokenSource(c.Ctx.Request), src, client, claimedUser)
 
     response := &app.AuthResponse {
         Success: 0,
@@ -38,7 +39,11 @@ func (c *AuthController) Post() {
         if credentialID == app.AppCredentialID() {
             kind = app.KindAppUser
         }
-        tokenString, exp, _ := app.NewKindAuthToken(dbToken, user_id, kind, credentialID, time.Now())
+        tokenString, exp, mintErr := app.NewKindAuthToken(dbToken, user_id, kind, credentialID, time.Now())
+        if mintErr == nil {
+            // counts and alerts on sessions asked for a user (models/tokensessions.go)
+            models.NoteTokenSession(kind == app.KindAppUser, credentialID, user_id, models.TokenSourcePrefixTag(c.Ctx.Request), client, time.Now())
+        }
         var responseUser *app.Auth = new(app.Auth);
         responseUser.Token = tokenString;
         responseUser.Expire_at = exp;
