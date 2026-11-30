@@ -539,3 +539,47 @@ func TestTheLoginLineSaysWhichAppBuild(t *testing.T) {
 		}
 	}
 }
+
+// Alerts on sessions asked for a user (models/tokensessions.go), through the real token login.
+func TestAnIntegratorAskingForAUserIsAlerted(t *testing.T) {
+	t.Setenv("TOKEN_LOGIN_SRC_KEY", srcTestKey)
+	models.ResetTokenSourcesForTest()
+	models.ResetTokenSessionsForTest()
+	defer models.ResetTokenSourcesForTest()
+	appCredential(t) // a different credential is the apps'
+	id, integrator := credential(t, "Alert-int", bcryptOf(t, "Alert-int"))
+
+	loginAs(t, integrator, "Alert-int", "", "198.51.100.40", "10.0.3.4:4431")
+	if logged(t, fmt.Sprintf("a non-app credential asked for a user (external_user=%d ", id)) {
+		t.Fatal("an integrator without a user_id alerted")
+	}
+	loginAs(t, integrator, "Alert-int", "4242", "198.51.100.40", "10.0.3.4:4431")
+	if !logged(t, fmt.Sprintf("a non-app credential asked for a user (external_user=%d client=pre-header src=%s)", id, srcTag("198.51.100.40"))) {
+		t.Fatal("no alert for an integrator asking for a user")
+	}
+	if logged(t, "4242)") {
+		t.Fatal("the user id is in the alert")
+	}
+}
+
+func TestOneSourceAskingForManyUsersIsAlerted(t *testing.T) {
+	t.Setenv("TOKEN_LOGIN_SRC_KEY", srcTestKey)
+	models.ResetTokenSourcesForTest()
+	models.ResetTokenSessionsForTest()
+	defer models.ResetTokenSourcesForTest()
+	appID, appUser := credential(t, "Alert-app", bcryptOf(t, "Alert-app"))
+	_ = beego.AppConfig.Set("appExternalUserId", fmt.Sprint(appID))
+	defer beego.AppConfig.Set("appExternalUserId", "")
+
+	want := fmt.Sprintf("one source got sessions for more than 20 distinct users within 10m0s (src=%s ", srcTag("198.51.100.41"))
+	for u := 1; u <= 20; u++ {
+		loginAs(t, appUser, "Alert-app", fmt.Sprint(7000+u), "198.51.100.41", "10.0.3.4:4431")
+	}
+	if logged(t, want) {
+		t.Fatal("alerted at 20 users")
+	}
+	loginAs(t, appUser, "Alert-app", "7021", "198.51.100.41", "10.0.3.4:4431")
+	if !logged(t, want) {
+		t.Fatal("no alert at 21 distinct users from one source")
+	}
+}
