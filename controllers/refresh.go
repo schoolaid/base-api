@@ -67,27 +67,19 @@ func (c *TokenRefreshController) Post() {
 	now := refreshNow()
 	result, err := models.RotateRefreshToken(credential, now, app.RefreshDeriveKey(), RefreshSubjectCheck)
 	if err != nil {
+		status := RefreshFailureStatus(err)
 		switch {
-		case errors.Is(err, models.ErrRefreshInvalid), errors.Is(err, models.ErrRefreshRevoked),
-			errors.Is(err, models.ErrRefreshExpired), errors.Is(err, models.ErrRefreshReused),
-			errors.Is(err, models.ErrRefreshSuperseded), errors.Is(err, models.ErrRefreshRefused):
+		case status == 401:
 			logs.Info("token refresh refused: %v", err)
-			c.Ctx.Output.SetStatus(401)
-		case errors.Is(err, models.ErrRefreshCheck):
-			// The service couldn't tell whether the user may refresh: nothing changed, try again.
-			response.Message = "unavailable"
-			c.Ctx.Output.SetStatus(503)
 		case isLockConflict(err):
-			// A deadlock victim (two refreshes of one family racing a revoke): its transaction rolled
-			// back and nothing changed, so the presented credential is untouched. 401, like any refused
-			// refresh (qa-1, #6); the app retries or logs in again.
-			logs.Info("token refresh refused: lock conflict: %v", err)
-			c.Ctx.Output.SetStatus(401)
-		default:
+			logs.Info("token refresh: lock conflict, nothing changed: %v", err)
+		case !errors.Is(err, models.ErrRefreshCheck):
 			logs.Error("token refresh failed: %v", err)
-			response.Message = "unavailable"
-			c.Ctx.Output.SetStatus(503)
 		}
+		if status == 503 {
+			response.Message = "unavailable"
+		}
+		c.Ctx.Output.SetStatus(status)
 		return
 	}
 	// Minting is local (HMAC with the service secret); it fails only on a broken key.
@@ -113,6 +105,24 @@ func SetRefreshNowForTest(now func() time.Time) (restore func()) {
 	old := refreshNow
 	refreshNow = now
 	return func() { refreshNow = old }
+}
+
+// RefreshFailureStatus is the answer to a failed rotation. 401 only when the credential itself is
+// refused: the apps forget a credential on 401. Anything that left it untouched is 503, which the apps
+// read as "keep it and try again":
+//   - the subject check couldn't answer (ErrRefreshCheck);
+//   - a lock conflict (a deadlock victim, or a lock wait timeout, e.g. two refreshes of one family
+//     racing a revoke): the transaction rolled back, so the presented credential is unchanged;
+//   - any other failure.
+func RefreshFailureStatus(err error) int {
+	switch {
+	case errors.Is(err, models.ErrRefreshInvalid), errors.Is(err, models.ErrRefreshRevoked),
+		errors.Is(err, models.ErrRefreshExpired), errors.Is(err, models.ErrRefreshReused),
+		errors.Is(err, models.ErrRefreshSuperseded), errors.Is(err, models.ErrRefreshRefused):
+		return 401
+	default:
+		return 503
+	}
 }
 
 // isLockConflict: MySQL/MariaDB's deadlock (1213) or lock wait timeout (1205).
