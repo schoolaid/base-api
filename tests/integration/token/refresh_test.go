@@ -3,7 +3,10 @@
 package token
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/BenMz/base_api/controllers"
 	"github.com/BenMz/base_api/models"
+	"github.com/beego/beego/v2/client/orm"
 	beego "github.com/beego/beego/v2/server/web"
 )
 
@@ -356,5 +360,132 @@ func TestTheReplacementIsNotStoredAndStillWorksAfterAnIdleGap(t *testing.T) {
 	*now = now.Add(30 * 24 * time.Hour)
 	if code, b := refresh(t, a.Data.RefreshToken); code != 200 || b.Data.RefreshToken == a.Data.RefreshToken {
 		t.Fatalf("after an idle month the replacement must still rotate: %d", code)
+	}
+}
+
+// A test-only derivation key (conf refreshDeriveKey; set in TestMain).
+const testDeriveKey = "refresh-derive-test-key-0123456789abcdef"
+
+func credentialParts(t *testing.T, c string) (int64, []byte) {
+	t.Helper()
+	parts := strings.Split(strings.TrimPrefix(c, models.RefreshTokenPrefix), ".")
+	var id int64
+	fmt.Sscan(parts[0], &id)
+	secret, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id, secret
+}
+
+// chainStep reads what an attacker with a copy of the table has for one row: its replacement's id and
+// the nonce it was derived with.
+func chainStep(t *testing.T, id int64) (int64, []byte) {
+	t.Helper()
+	var rows []struct {
+		ReplacedBy int64
+		NextNonce  string
+	}
+	if _, err := orm.NewOrm().Raw("SELECT IFNULL(replaced_by, 0) AS replaced_by, IFNULL(HEX(next_nonce), '') AS next_nonce FROM app_refresh_token WHERE id = ?", id).QueryRows(&rows); err != nil || len(rows) != 1 {
+		t.Fatalf("row %d: %v", id, err)
+	}
+	nonce, _ := hex.DecodeString(rows[0].NextNonce)
+	return rows[0].ReplacedBy, nonce
+}
+
+// walk derives two replacements ahead from c0 and the table, with a guessed key and label.
+func walk(t *testing.T, c0 string, key []byte, label string, keyedBySecret bool) string {
+	t.Helper()
+	id, secret := credentialParts(t, c0)
+	for step := 0; step < 2; step++ {
+		next, nonce := chainStep(t, id)
+		k := key
+		if keyedBySecret {
+			k = secret
+		}
+		m := hmac.New(sha256.New, k)
+		m.Write([]byte(label))
+		if !keyedBySecret {
+			m.Write(secret)
+		}
+		m.Write(nonce)
+		secret, id = m.Sum(nil), next
+	}
+	return fmt.Sprintf("%s%d.%s", models.RefreshTokenPrefix, id, base64.RawURLEncoding.EncodeToString(secret))
+}
+
+// qa-1 (#6, P2): an old spent credential plus a read of app_refresh_token (a replica, a backup) must
+// not walk the chain forward to the live credential. The attacker has C0 and every row (nonces,
+// replaced_by) but not the server's derivation key: nothing they derive two rotations ahead
+// refreshes, and the live credential is untouched.
+func TestAnOldCredentialPlusTheTableCantDeriveTheLiveOne(t *testing.T) {
+	appCredential(t)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	c0, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 88}, "", *now)
+	*now = now.Add(time.Minute)
+	_, a := refresh(t, c0)
+	*now = now.Add(time.Minute)
+	_, b := refresh(t, a.Data.RefreshToken)
+
+	// The control: with the real key the walk DOES reach the live credential, so the refusals below
+	// are the key's doing, not a broken walk.
+	if got := walk(t, c0, []byte(testDeriveKey), "app_refresh_token successor v2", false); got != b.Data.RefreshToken {
+		t.Fatal("the control walk with the server key does not reproduce the live credential")
+	}
+	for _, guess := range []struct {
+		key     []byte
+		label   string
+		bySecrt bool
+	}{
+		{nil, "app_refresh_token successor v1", true}, // the old, unkeyed derivation qa-1 broke
+		{[]byte("not the server key"), "app_refresh_token successor v2", false},
+		{make([]byte, 32), "app_refresh_token successor v2", false},
+	} {
+		if code, _ := refresh(t, walk(t, c0, guess.key, guess.label, guess.bySecrt)); code != 401 {
+			t.Fatalf("a credential derived without the server key refreshed (%s): %d", guess.label, code)
+		}
+	}
+	if code, _ := refresh(t, b.Data.RefreshToken); code != 200 {
+		t.Fatalf("the live credential was disturbed: %d", code)
+	}
+}
+
+// No derivation key configured: replacements are random and the grace is off; a parallel request is
+// refused as superseded, never a revoke.
+func TestWithoutADeriveKeyTheGraceIsOffAndNothingIsRevoked(t *testing.T) {
+	appCredential(t)
+	_ = beego.AppConfig.Set("refreshDeriveKey", "")
+	defer beego.AppConfig.Set("refreshDeriveKey", testDeriveKey)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	c, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 89}, "", *now)
+	code, a := refresh(t, c)
+	if code != 200 {
+		t.Fatalf("rotation without a key: %d", code)
+	}
+	*now = now.Add(5 * time.Second)
+	if code, _ := refresh(t, c); code != 401 {
+		t.Fatalf("without a key the grace must be off: %d", code)
+	}
+	if code, _ := refresh(t, a.Data.RefreshToken); code != 200 {
+		t.Fatal("the refused parallel request revoked the family")
+	}
+}
+
+// qa-1 (#6, P3): a user_id in the request is ignored; the JWT is for the credential's user.
+func TestAUserIDInTheRequestIsIgnored(t *testing.T) {
+	appCredential(t)
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	c, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 90}, "", *now)
+	form := url.Values{"refresh_token": {c}, "user_id": {"4242"}}
+	r := httptest.NewRequest("POST", "/token/refresh?user_id=4243", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	beego.BeeApp.Handlers.ServeHTTP(w, r)
+	var e refreshEnvelope
+	if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil || w.Code != 200 || e.Data == nil {
+		t.Fatalf("refresh: %d", w.Code)
+	}
+	if uid := claimsOf(t, e.Data.Token)["user_id"].(float64); uid != 90 {
+		t.Fatalf("user_id %v, want 90 (the credential's)", uid)
 	}
 }

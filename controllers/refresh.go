@@ -4,6 +4,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"github.com/BenMz/base_api/app"
 	"github.com/BenMz/base_api/models"
 	"github.com/beego/beego/v2/core/logs"
@@ -56,13 +58,19 @@ func (c *TokenRefreshController) Post() {
 		return
 	}
 	now := refreshNow()
-	result, err := models.RotateRefreshToken(credential, now)
+	result, err := models.RotateRefreshToken(credential, now, app.RefreshDeriveKey())
 	if err != nil {
 		switch {
 		case errors.Is(err, models.ErrRefreshInvalid), errors.Is(err, models.ErrRefreshRevoked),
 			errors.Is(err, models.ErrRefreshExpired), errors.Is(err, models.ErrRefreshReused),
 			errors.Is(err, models.ErrRefreshSuperseded):
 			logs.Info("token refresh refused: %v", err)
+			c.Ctx.Output.SetStatus(401)
+		case isLockConflict(err):
+			// A deadlock victim (two refreshes of one family racing a revoke): its transaction rolled
+			// back and nothing changed, so the presented credential is untouched. 401, like any refused
+			// refresh (qa-1, #6); the app retries or logs in again.
+			logs.Info("token refresh refused: lock conflict: %v", err)
 			c.Ctx.Output.SetStatus(401)
 		default:
 			logs.Error("token refresh failed: %v", err)
@@ -94,4 +102,10 @@ func SetRefreshNowForTest(now func() time.Time) (restore func()) {
 	old := refreshNow
 	refreshNow = now
 	return func() { refreshNow = old }
+}
+
+// isLockConflict: MySQL/MariaDB's deadlock (1213) or lock wait timeout (1205).
+func isLockConflict(err error) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && (me.Number == 1213 || me.Number == 1205)
 }

@@ -15,12 +15,14 @@ package models
 // family (a copy is in someone else's hands), except within RefreshGrace of its replacement: parallel
 // requests at app start all present the same credential, and each gets the same replacement back.
 //
-// ⚠️ THE REPLACEMENT IS DERIVED, NOT STORED: HMAC-SHA256(presented secret, label + a random nonce kept
-// on the replaced row). Within the grace, whoever presents the replaced credential recomputes it and
-// it is checked against the replacement's stored hash. Nothing but hashes and nonces is ever stored:
-// a database copy alone yields no credential, and a stolen credential alone can't compute the next
-// one (the nonce is random and only in the database), so rotation still shakes a thief off. No
-// service secret is involved, so a JWT key rotation changes nothing here.
+// ⚠️ THE REPLACEMENT IS DERIVED, NOT STORED: HMAC-SHA256 under a DEDICATED SERVER KEY (conf
+// refreshDeriveKey, from Secrets Manager; not the JWT key) of the presented secret and a random nonce
+// kept on the replaced row. Within the grace, whoever presents the replaced credential recomputes it,
+// and it is checked against the replacement's stored hash. The key is what makes this safe (qa-1, #6):
+// without it, an old spent credential plus a read of this table (a replica, a backup) walked the chain
+// forward to the live credential. With it, a database copy, an old credential, or both yield nothing.
+// No key configured: each replacement is fully random and the grace is off (a parallel request at app
+// start gets "superseded", never a revoke). A family revoke also clears its nonces.
 
 import (
 	"crypto/hmac"
@@ -136,8 +138,9 @@ func parseUTC(s string) (time.Time, bool) {
 	return t, err == nil
 }
 
-// RotateRefreshToken trades a credential for its replacement. A refusal is one of the Err* values.
-func RotateRefreshToken(credential string, now time.Time) (*RefreshResult, error) {
+// RotateRefreshToken trades a credential for its replacement. deriveKey is the server's derivation key
+// (nil: no grace). A refusal is one of the Err* values.
+func RotateRefreshToken(credential string, now time.Time, deriveKey []byte) (*RefreshResult, error) {
 	id, secret, ok := parseRefreshCredential(credential)
 	if !ok {
 		return nil, ErrRefreshInvalid
@@ -157,7 +160,7 @@ func RotateRefreshToken(credential string, now time.Time) (*RefreshResult, error
 	if err != nil {
 		return nil, err
 	}
-	result, refusal, err := rotateInTx(tx, id, secret, now)
+	result, refusal, err := rotateInTx(tx, id, secret, now, deriveKey)
 	if err != nil {
 		_ = tx.Rollback()
 		return nil, err
@@ -195,7 +198,7 @@ func hashMatches(secret []byte, storedHex string) bool {
 
 // rotateInTx re-reads the row under its lock and returns a refusal as a value (not an error), so a
 // family revoke still commits.
-func rotateInTx(tx orm.TxOrmer, id int64, secret []byte, now time.Time) (*RefreshResult, error, error) {
+func rotateInTx(tx orm.TxOrmer, id int64, secret []byte, now time.Time, deriveKey []byte) (*RefreshResult, error, error) {
 	row, err := readRefreshRow(tx, id, true)
 	if err != nil {
 		return nil, nil, err
@@ -214,7 +217,7 @@ func rotateInTx(tx orm.TxOrmer, id int64, secret []byte, now time.Time) (*Refres
 	if row.UsedAt != "" {
 		usedAt, _ := parseUTC(row.UsedAt)
 		if now.Sub(usedAt) <= RefreshGrace {
-			return graceReplacement(tx, row, secret, subject)
+			return graceReplacement(tx, row, secret, subject, deriveKey)
 		}
 		if err := revokeFamily(tx, row.FamilyId, "reuse", now); err != nil {
 			return nil, nil, err
@@ -222,17 +225,34 @@ func rotateInTx(tx orm.TxOrmer, id int64, secret []byte, now time.Time) (*Refres
 		logs.Warn("refresh family revoked: family=%d user=%d reason=reuse", row.FamilyId, row.UserId)
 		return nil, ErrRefreshReused, nil
 	}
-	nonce := make([]byte, 16)
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, nil, err
+	var nextSecret []byte
+	nonceHex := ""
+	if len(deriveKey) > 0 {
+		nonce := make([]byte, 16)
+		if _, err := rand.Read(nonce); err != nil {
+			return nil, nil, err
+		}
+		nextSecret = successorSecret(deriveKey, secret, nonce)
+		nonceHex = hex.EncodeToString(nonce)
+	} else {
+		// No derivation key: a fully random replacement, and no grace for it.
+		nextSecret = make([]byte, 32)
+		if _, err := rand.Read(nextSecret); err != nil {
+			return nil, nil, err
+		}
 	}
-	nextSecret := successorSecret(secret, nonce)
 	nextID, expires, err := insertRefreshRow(tx, row.FamilyId, subject, nullableDevice(row.DeviceId), nextSecret, now)
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := tx.Raw("UPDATE app_refresh_token SET used_at = ?, replaced_by = ?, next_nonce = UNHEX(?) WHERE id = ?",
-		utcString(now), nextID, hex.EncodeToString(nonce), row.Id).Exec(); err != nil {
+	if nonceHex != "" {
+		_, err = tx.Raw("UPDATE app_refresh_token SET used_at = ?, replaced_by = ?, next_nonce = UNHEX(?) WHERE id = ?",
+			utcString(now), nextID, nonceHex, row.Id).Exec()
+	} else {
+		_, err = tx.Raw("UPDATE app_refresh_token SET used_at = ?, replaced_by = ?, next_nonce = NULL WHERE id = ?",
+			utcString(now), nextID, row.Id).Exec()
+	}
+	if err != nil {
 		return nil, nil, err
 	}
 	logs.Info("token refresh: rotated user=%d family=%d", row.UserId, row.FamilyId)
@@ -243,17 +263,17 @@ func rotateInTx(tx orm.TxOrmer, id int64, secret []byte, now time.Time) (*Refres
 // replacement comes back only while it is itself live and unused, and only if it recomputes to the
 // stored hash; otherwise the request is refused WITHOUT a revoke (a late or parallel request is no
 // sign of theft, and the chain can't be walked forward from a replaced credential).
-func graceReplacement(tx orm.TxOrmer, row *refreshRow, secret []byte, subject RefreshSubject) (*RefreshResult, error, error) {
+func graceReplacement(tx orm.TxOrmer, row *refreshRow, secret []byte, subject RefreshSubject, deriveKey []byte) (*RefreshResult, error, error) {
 	next, err := readRefreshRow(tx, row.ReplacedBy, false)
 	if err != nil {
 		return nil, nil, err
 	}
 	nonce, err := hex.DecodeString(row.NextNonce)
-	if err != nil || len(nonce) == 0 || next == nil || next.Revoked != 0 || next.UsedAt != "" {
+	if err != nil || len(nonce) == 0 || len(deriveKey) == 0 || next == nil || next.Revoked != 0 || next.UsedAt != "" {
 		logs.Info("token refresh: superseded user=%d family=%d", row.UserId, row.FamilyId)
 		return nil, ErrRefreshSuperseded, nil
 	}
-	nextSecret := successorSecret(secret, nonce)
+	nextSecret := successorSecret(deriveKey, secret, nonce)
 	if !hashMatches(nextSecret, next.TokenHash) {
 		logs.Warn("token refresh: grace replacement does not recompute user=%d family=%d", row.UserId, row.FamilyId)
 		return nil, ErrRefreshSuperseded, nil
@@ -263,10 +283,11 @@ func graceReplacement(tx orm.TxOrmer, row *refreshRow, secret []byte, subject Re
 	return &RefreshResult{Credential: refreshCredential(next.Id, nextSecret), ExpiresAt: nextExpires, Subject: subject, FamilyID: row.FamilyId, Grace: true}, nil, nil
 }
 
-// successorSecret: the replacement's secret (see the file comment).
-func successorSecret(secret, nonce []byte) []byte {
-	m := hmac.New(sha256.New, secret)
-	m.Write([]byte("app_refresh_token successor v1"))
+// successorSecret: the replacement's secret, under the server's derivation key (see the file comment).
+func successorSecret(deriveKey, secret, nonce []byte) []byte {
+	m := hmac.New(sha256.New, deriveKey)
+	m.Write([]byte("app_refresh_token successor v2"))
+	m.Write(secret)
 	m.Write(nonce)
 	return m.Sum(nil)
 }
@@ -303,7 +324,7 @@ func revokeFamily(tx orm.TxOrmer, familyID int64, reason string, now time.Time) 
 	if _, err := tx.Raw("SELECT id FROM app_refresh_token WHERE family_id = ? ORDER BY id FOR UPDATE", familyID).QueryRows(&ids); err != nil {
 		return err
 	}
-	_, err := tx.Raw("UPDATE app_refresh_token SET revoked_at = ?, revoked_reason = ? WHERE family_id = ? AND revoked_at IS NULL",
+	_, err := tx.Raw("UPDATE app_refresh_token SET revoked_at = ?, revoked_reason = ?, next_nonce = NULL WHERE family_id = ? AND revoked_at IS NULL",
 		utcString(now), reason, familyID).Exec()
 	return err
 }

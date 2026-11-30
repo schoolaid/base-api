@@ -9,6 +9,7 @@ import(
     "errors"
     "strconv"
     "strings"
+    "sync"
     "time"
     // "fmt"
 )
@@ -93,6 +94,23 @@ func AppCredentialID() int64 {
 	}
 	return v
 }
+
+// RefreshDeriveKey is the server key the refresh replacements are derived under (conf
+// refreshDeriveKey, from Secrets Manager; deliberately NOT the JWT signing key). Read per call, like
+// the other keys. Shorter than 32 bytes (or unset) means none: replacements are then fully random and
+// the 30 s grace is off, which is safe. Warns once while it is missing.
+func RefreshDeriveKey() []byte {
+	v := strings.TrimSpace(beego.AppConfig.DefaultString("refreshDeriveKey", ""))
+	if len(v) < 32 {
+		refreshDeriveKeyWarning.Do(func() {
+			logs.Warn("refreshDeriveKey is unset or shorter than 32 bytes: refresh replacements are random and the grace is off")
+		})
+		return nil
+	}
+	return []byte(v)
+}
+
+var refreshDeriveKeyWarning sync.Once
 
 // Context keys ParseJWT sets on a verified token (absent on a token minted before kinds).
 const (
