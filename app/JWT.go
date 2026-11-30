@@ -9,6 +9,7 @@ import(
     "errors"
     "strconv"
     "strings"
+    "sync"
     "time"
     // "fmt"
 )
@@ -61,6 +62,61 @@ func NewAuthToken(userToken string, userId int64, now time.Time) (string, int64,
 	token, err := MintJWT(userToken, userId, exp)
 	return token, exp, err
 }
+
+// Token kinds (sessions phase A). KindAppUser: the apps' credential, or a refresh of an app login.
+// KindExternalUser: any other credential (an integrator). A token minted before kinds has none.
+const (
+	KindAppUser      = "app_user"
+	KindExternalUser = "external_user"
+)
+
+// NewKindAuthToken is NewAuthToken plus two claims: kind, and eu, the id of the credential that
+// minted it. The shape is otherwise unchanged (expire_at a string, user_id a number, token), so every
+// verifier keeps reading it as before.
+func NewKindAuthToken(userToken string, userId int64, kind string, credentialID int64, now time.Time) (string, int64, error) {
+	exp := now.UTC().Unix() + TokenLifetimeSeconds()
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"token":     userToken,
+		"expire_at": strconv.FormatInt(exp, 10),
+		"user_id":   userId,
+		"kind":      kind,
+		"eu":        credentialID,
+	}).SignedString(Secret_key)
+	return token, exp, err
+}
+
+// AppCredentialID is the external_user id of the apps' own credential (conf appExternalUserId,
+// default 1): its tokens are KindAppUser, every other credential's are KindExternalUser.
+func AppCredentialID() int64 {
+	v := beego.AppConfig.DefaultInt64("appExternalUserId", 1)
+	if v <= 0 {
+		return 1
+	}
+	return v
+}
+
+// RefreshDeriveKey is the server key the refresh replacements are derived under (conf
+// refreshDeriveKey, from Secrets Manager; deliberately NOT the JWT signing key). Read per call, like
+// the other keys. Shorter than 32 bytes (or unset) means none: replacements are then fully random and
+// the 30 s grace is off, which is safe. Warns once while it is missing.
+func RefreshDeriveKey() []byte {
+	v := strings.TrimSpace(beego.AppConfig.DefaultString("refreshDeriveKey", ""))
+	if len(v) < 32 {
+		refreshDeriveKeyWarning.Do(func() {
+			logs.Warn("refreshDeriveKey is unset or shorter than 32 bytes: refresh replacements are random and the grace is off")
+		})
+		return nil
+	}
+	return []byte(v)
+}
+
+var refreshDeriveKeyWarning sync.Once
+
+// Context keys ParseJWT sets on a verified token (absent on a token minted before kinds).
+const (
+	CtxTokenKind       = "jwt_kind"
+	CtxTokenCredential = "jwt_eu"
+)
 
 // timeNow is time.Now, replaceable in tests.
 var timeNow = time.Now
@@ -256,6 +312,13 @@ func ParseJWT(ctx *context.Context) (bool, int64, string) {
 	}
 	if hasExpiredJWT(expire_at) {
 		return false, 0, "Token has expired"
+	}
+	// kind / eu: optional (tokens minted before them have neither); read, never required.
+	if kind, ok := claims["kind"].(string); ok {
+		ctx.Input.SetData(CtxTokenKind, kind)
+	}
+	if eu, ok := claims["eu"].(float64); ok {
+		ctx.Input.SetData(CtxTokenCredential, int64(eu))
 	}
 	return true, userId, "Success"
 }

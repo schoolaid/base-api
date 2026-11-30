@@ -31,6 +31,15 @@ func GetExternalUser(token string) (v *ExternalUser, err error) {
 	return nil, err
 }
 
+// GetExternalUserByID reads a credential by id (the refresh route mints with the apps' own).
+func GetExternalUserByID(id int64) (*ExternalUser, error) {
+	v := &ExternalUser{Id: id}
+	if err := orm.NewOrm().Read(v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
 func GetExternalUserSchool(id int64) (v *ExternalUserSchool, err error) {
 	o := orm.NewOrm()
 	v = &ExternalUserSchool{ExternalUserId: id}

@@ -16,6 +16,7 @@ type ApiController struct {
 func (c *ApiController) Prepare() {
 	if isValid, user_id, message := app.ParseJWT(c.Ctx); isValid {
 		c.Data["logged_user"] = user_id;
+		noteIntegratorOnParentRoute(c.Ctx)
         if a, ok := c.AppController.(NestPreparer); ok {
                 a.NestPrepare()
         }
