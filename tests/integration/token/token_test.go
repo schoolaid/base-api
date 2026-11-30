@@ -63,7 +63,7 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 	}
-	routers.RegisterTokenRefresh()
+	routers.RegisterTokenRefresh(nil)
 	_ = beego.AppConfig.Set("refreshDeriveKey", testDeriveKey)
 	code := m.Run()
 	os.RemoveAll(dir)

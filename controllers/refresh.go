@@ -37,6 +37,12 @@ type RefreshResponseData struct {
 
 var refreshNow = time.Now
 
+// RefreshSubjectCheck, when set by the service that mounts the route (routers.RegisterTokenRefresh),
+// says whether a refreshed credential's user may still get a JWT: the service knows its own accounts
+// (deleted, switched off, an expired subaccount); this module doesn't. A user it refuses gets every
+// refresh credential revoked, and the refresh answers 401. Unset: every live credential refreshes.
+var RefreshSubjectCheck func(userID, subaccountID int64) (ok bool, reason string)
+
 func (c *TokenRefreshController) Post() {
 	// ⚠️ FROM THE POST BODY ONLY. GetString also reads the URL query, and a 90-day credential in a
 	// query string lands in every access, proxy and ingress log on the way.
@@ -78,6 +84,16 @@ func (c *TokenRefreshController) Post() {
 			c.Ctx.Output.SetStatus(503)
 		}
 		return
+	}
+	if check := RefreshSubjectCheck; check != nil {
+		if ok, reason := check(result.Subject.UserID, result.Subject.SubaccountID); !ok {
+			if _, err := models.RevokeUserRefreshTokens(result.Subject.UserID, "refused:"+reason, now); err != nil {
+				logs.Error("token refresh: refused user=%d not revoked: %v", result.Subject.UserID, err)
+			}
+			logs.Info("token refresh refused: user=%d reason=%s", result.Subject.UserID, reason)
+			c.Ctx.Output.SetStatus(401)
+			return
+		}
 	}
 	// Minting is local (HMAC with the service secret); it fails only on a broken key.
 	jwtString, exp, err := app.NewKindAuthToken(appCredential.Token, result.Subject.UserID, app.KindAppUser, appCredential.Id, now)

@@ -489,3 +489,28 @@ func TestAUserIDInTheRequestIsIgnored(t *testing.T) {
 		t.Fatalf("user_id %v, want 90 (the credential's)", uid)
 	}
 }
+
+// A service's subject check (a deleted or switched-off account): the refresh answers 401 and every
+// credential of that user is revoked; other users are untouched.
+func TestARefusedSubjectGets401AndLosesEveryCredential(t *testing.T) {
+	appCredential(t)
+	controllers.RefreshSubjectCheck = func(userID, _ int64) (bool, string) { return userID != 91, "deleted" }
+	defer func() { controllers.RefreshSubjectCheck = nil }()
+	now := clockAt(t, time.Now().UTC().Truncate(time.Second))
+	a, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 91}, "phone", *now)
+	b, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 91}, "tablet", *now)
+	other, _, _ := models.IssueRefreshToken(models.RefreshSubject{UserID: 92}, "", *now)
+	if code, e := refresh(t, a); code != 401 || e.Data != nil {
+		t.Fatalf("a refused subject got %d %+v", code, e)
+	}
+	controllers.RefreshSubjectCheck = nil
+	if code, _ := refresh(t, b); code != 401 {
+		t.Fatal("the refused user's other credential still refreshes")
+	}
+	if code, _ := refresh(t, other); code != 200 {
+		t.Fatal("another user was affected")
+	}
+	if !logged(t, "token refresh refused: user=91 reason=deleted") {
+		t.Error("no refusal line")
+	}
+}
