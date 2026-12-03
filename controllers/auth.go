@@ -43,6 +43,10 @@ func (c *AuthController) Post() {
         if mintErr == nil {
             // counts and alerts on sessions asked for a user (models/tokensessions.go)
             models.NoteTokenSession(kind == app.KindAppUser, credentialID, user_id, models.TokenSourcePrefixTag(c.Ctx.Request), client, time.Now())
+            // LEGACY_SESSION_TELEMETRY (models/legacysessions.go): counts only
+            if kind == app.KindAppUser && user_id > 0 && models.LegacySessionTelemetryOn() {
+                models.NoteLegacySessionLogin(user_id, client, time.Now())
+            }
         }
         var responseUser *app.Auth = new(app.Auth);
         responseUser.Token = tokenString;
