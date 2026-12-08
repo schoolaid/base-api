@@ -46,6 +46,12 @@ section (`[prod]`) or at the top level.
 Until step 2 the old key still verifies tokens, so a leaked old key stays
 usable for that window: step 2 is what completes the rotation.
 
+## Environment switches
+
+| variable | meaning | default |
+|---|---|---|
+| `LEGACY_SESSION_TELEMETRY` | For `/token` logins that name an account: any non-empty value counts, per minute and by app build, how many of those accounts already have a live refresh credential (`legacy session telemetry: …`, counts only). It changes no answer. Set it only where `app_refresh_token` is readable. | unset: nothing read |
+
 ## Tests
 
 ```sh
