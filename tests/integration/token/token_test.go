@@ -1,13 +1,10 @@
 //go:build integration
 
-// The token route during PR 5's transition (Notion 999): the plain text still decides, exactly as
-// MySQL compares it (utf8mb3_general_ci ignores case, trailing spaces and accents), and two log
-// lines tell the contract step when it is safe to let the hash decide alone:
-//   - "collation-only match": MySQL accepted a password an exact compare would refuse;
-//   - "no password hash": a login succeeded for a credential without a password_hash.
-//
-// A blanked plain text logs nothing in. The model no longer maps the password column, so dropping
-// it can't break GetExternalUser.
+// The token route after PR 5's step 1a (Notion 999 / 424c): password_hash decides, with bcrypt's
+// exact compare; no hash means disabled. The plain text no longer lets anyone in. While it still
+// exists, a refusal it would have accepted is a Warn line and a Sentry alert, so a credential the
+// hash locks out is seen before step 1e empties the column. The model doesn't map the password
+// column, so emptying or dropping it can't break GetExternalUser or the login.
 //
 //	BASEAPI_TEST_MYSQL_DSN='user:pass@tcp(127.0.0.1:3306)/baseapi_token_test' go test -tags integration ./tests/integration/token/
 package token
@@ -24,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BenMz/base_api/models"
 	"github.com/BenMz/base_api/routers"
@@ -131,100 +129,228 @@ func bcryptOf(t *testing.T, plaintext string) *string {
 	return hashOf(string(h))
 }
 
-// line is the transition line every successful login writes (models/tokenlogin.go). It ends in
-// a field after the id, so external_user=2 never matches external_user=20.
-func line(id int64, match, hashAccepts string) string {
-	return fmt.Sprintf("token login: external_user=%d app=base_api match=%s hash_accepts=%s", id, match, hashAccepts)
+// okLine is the line every successful login writes (models/tokenlogin.go). It ends in a field
+// after the id, so external_user=2 never matches external_user=20.
+func okLine(id int64) string {
+	return fmt.Sprintf("token login: external_user=%d app=base_api match=hash", id)
 }
 
-func TestAnExactPasswordWithAMatchingHashLogsInClean(t *testing.T) {
+func refusedLine(id int64, why string) string {
+	return fmt.Sprintf("token login refused: external_user=%d app=base_api: %s", id, why)
+}
+
+// wouldHaveAccepted is the Warn line and Sentry alert for a login the plain text would have let in.
+func wouldHaveAccepted(id int64, reason string) string {
+	return fmt.Sprintf("token login refused by the hash, the plain text would have accepted it (external_user=%d app=base_api reason=%s ", id, reason)
+}
+
+func refusedAsToday(e envelope) bool {
+	return e.Success == 0 && e.Message == "Invalid username or password"
+}
+
+func TestTheRightPasswordLogsIn(t *testing.T) {
 	id, user := credential(t, "Exact-pw-1", bcryptOf(t, "Exact-pw-1"))
 	e := login(t, user, "Exact-pw-1")
 	if e.Success != 1 || e.Data == nil || e.Data.Token == "" {
-		t.Fatalf("an exact password: %+v", e)
+		t.Fatalf("the right password: %+v", e)
 	}
-	if !logged(t, line(id, "exact", "yes")) {
-		t.Error("a clean login did not write its positive line (silence must never read as safe)")
+	if !logged(t, okLine(id)) {
+		t.Error("a login did not write its line")
 	}
 }
 
-// (b), the TL's call: accepted as today, and logged, until the contract step.
-func TestACollationOnlyMatchIsAcceptedAndLogged(t *testing.T) {
+// PR 5: the hash decides. A spelling only MySQL's collation accepted (case, trailing spaces,
+// accents) is refused; the plain text would have let it in, so it is a Warn line and an alert.
+func TestACollationOnlySpellingIsRefusedAndAlerted(t *testing.T) {
+	alerts := models.CaptureHashRefusalAlertsForTest()
+	defer alerts.Restore()
 	for _, sent := range []string{"exact-pw-2", "EXACT-PW-2", "Exact-pw-2  ", "Exáct-pw-2"} {
 		id, user := credential(t, "Exact-pw-2", bcryptOf(t, "Exact-pw-2"))
-		if e := login(t, user, sent); e.Success != 1 {
-			t.Errorf("%q against %q: refused (%q), want today's acceptance", sent, "Exact-pw-2", e.Message)
+		if e := login(t, user, sent); !refusedAsToday(e) {
+			t.Errorf("%q against a hash of %q: %+v, want a refusal", sent, "Exact-pw-2", e)
 			continue
 		}
-		// The hash is of the stored spelling, so it refuses the typed one: what the contract step would do.
-		if !logged(t, line(id, "collation", "no")) {
-			t.Errorf("%q: not logged as a collation-only match the hash would refuse", sent)
+		if !logged(t, wouldHaveAccepted(id, "mismatch")) || !alerts.Contains(wouldHaveAccepted(id, "mismatch")) {
+			t.Errorf("%q: refused without the plain-text line and alert", sent)
 		}
 	}
 }
 
-// Adversarial review: support changes a password by editing the plain text, so a hash made before
-// stays behind. That login must say the hash would refuse it.
-func TestAStaleHashIsLogged(t *testing.T) {
+// Support changes a password by editing the plain text, leaving the hash behind. Until step 1e
+// both must agree: the edited password is refused by the hash (alerted: the plain text would have
+// let it in), and the old one by the plain text (alerted: plain_text_differs). After 1e's switch
+// the hash alone decides.
+func TestAStaleHashLogsNobodyInUntilStep1e(t *testing.T) {
+	alerts := models.CaptureHashRefusalAlertsForTest()
+	defer alerts.Restore()
 	id, user := credential(t, "Changed-by-support", bcryptOf(t, "Old-pw"))
-	if e := login(t, user, "Changed-by-support"); e.Success != 1 {
-		t.Fatalf("the plain text must still decide: %+v", e)
+	if e := login(t, user, "Changed-by-support"); !refusedAsToday(e) {
+		t.Errorf("the plain text decided: %+v", e)
 	}
-	if !logged(t, line(id, "exact", "no")) {
-		t.Error("a stale hash was not logged as one the hash would refuse")
+	if !alerts.Contains(wouldHaveAccepted(id, "mismatch")) {
+		t.Error("the refusal the plain text would have accepted was not alerted")
+	}
+	if e := login(t, user, "Old-pw"); !refusedAsToday(e) {
+		t.Errorf("before 1e, the hash alone let the old password in: %+v", e)
+	}
+	if !logged(t, refusedLine(id, "plain text differs")) || !alerts.Contains(fmt.Sprintf("(external_user=%d app=base_api reason=plain_text_differs ", id)) {
+		t.Error("a plain text that disagrees with an accepting hash was not logged and alerted")
+	}
+	defer models.SetHashOnlyForTest(true)()
+	if e := login(t, user, "Old-pw"); e.Success != 1 {
+		t.Errorf("after 1e's switch the hash's password was refused: %+v", e)
 	}
 }
 
-func TestALoginWithoutAHashIsLogged(t *testing.T) {
-	id, user := credential(t, "No-hash-pw", nil)
-	login(t, user, "No-hash-pw")
-	if !logged(t, line(id, "exact", "absent")) {
-		t.Error("a login without a password_hash was not logged")
+// No hash = disabled (#395's disable nulls it), whatever the plain text holds. When the plain
+// text would have accepted the login, that is alerted: a credential nobody hashed.
+func TestNoHashMeansDisabled(t *testing.T) {
+	alerts := models.CaptureHashRefusalAlertsForTest()
+	defer alerts.Restore()
+	for _, hash := range []*string{nil, hashOf("")} {
+		id, user := credential(t, "No-hash-pw", hash)
+		for _, sent := range []string{"No-hash-pw", "", "anything"} {
+			if e := login(t, user, sent); !refusedAsToday(e) {
+				t.Errorf("no hash, sent %q: %+v", sent, e)
+			}
+		}
+		if e := loginWithoutPassword(t, user); !refusedAsToday(e) {
+			t.Errorf("no hash, no password field: %+v", e)
+		}
+		if !logged(t, refusedLine(id, "no password hash")) {
+			t.Error("the refusal was not logged")
+		}
+		if !alerts.Contains(wouldHaveAccepted(id, "no_hash")) {
+			t.Error("a plain text that would have let it in was not alerted")
+		}
 	}
+}
+
+// Id 72 today: disabled by #395 (plain text and hash both blank). Refused, and no alert: nothing
+// would have let it in.
+func TestADisabledCredentialIsRefusedWithoutAnAlert(t *testing.T) {
+	alerts := models.CaptureHashRefusalAlertsForTest()
+	defer alerts.Restore()
+	for _, blank := range []string{"", "   "} {
+		id, user := credential(t, blank, nil)
+		for _, sent := range []string{"", " ", blank, "x"} {
+			if e := login(t, user, sent); !refusedAsToday(e) {
+				t.Errorf("disabled, sent %q: %+v", sent, e)
+			}
+		}
+		if !logged(t, refusedLine(id, "no password hash")) {
+			t.Error("the refusal was not logged")
+		}
+		if alerts.Contains(fmt.Sprintf("external_user=%d ", id)) {
+			t.Error("a disabled credential was alerted")
+		}
+	}
+}
+
+// Until step 1e a blank plain text still disables a credential, whatever its hash (as before 1a,
+// and as external-api): support's hand-disable keeps working. Logged, not alerted.
+func TestBeforeStep1eABlankPlainTextStillDisables(t *testing.T) {
+	alerts := models.CaptureHashRefusalAlertsForTest()
+	defer alerts.Restore()
+	for _, blank := range []string{"", "   "} {
+		id, user := credential(t, blank, bcryptOf(t, "Hand-disabled-pw"))
+		if e := login(t, user, "Hand-disabled-pw"); !refusedAsToday(e) {
+			t.Errorf("plain text %q, right password: %+v, want the disable to hold", blank, e)
+		}
+		if !logged(t, refusedLine(id, "blank plain text (disabled)")) {
+			t.Error("the refusal was not logged")
+		}
+		if alerts.Contains(fmt.Sprintf("external_user=%d ", id)) {
+			t.Error("a hand-disable was alerted")
+		}
+	}
+}
+
+// Step 1e sets TOKEN_LOGIN_HASH_ONLY, then empties the plain text: the hash alone keeps the login.
+func TestAfterStep1eAnEmptiedPlainTextStillLogsIn(t *testing.T) {
+	defer models.SetHashOnlyForTest(true)()
+	for _, blank := range []string{"", "   "} {
+		id, user := credential(t, blank, bcryptOf(t, "After-1e-pw"))
+		if e := login(t, user, "After-1e-pw"); e.Success != 1 {
+			t.Errorf("plain text %q, right password: %+v", blank, e)
+		}
+		if !logged(t, okLine(id)) {
+			t.Error("no login line")
+		}
+		if e := login(t, user, blank); !refusedAsToday(e) {
+			t.Errorf("plain text %q, sent it: %+v", blank, e)
+		}
+	}
+}
+
+// The apps' credential (id 1 in prod): every app login. It passes today (hash and plain text
+// agree, as all 88 live credentials do in prod), and after step 1e by its hash alone; it still
+// mints app_user. PHP writes $2y$ hashes: the same algorithm, accepted.
+func TestTheAppCredentialLogsInBeforeAndAfterStep1e(t *testing.T) {
+	hash := strings.Replace(*bcryptOf(t, "App-1-pw"), "$2a$", "$2y$", 1)
+	id, user := credential(t, "App-1-pw", &hash)
+	_ = beego.AppConfig.Set("appExternalUserId", fmt.Sprint(id))
+	defer beego.AppConfig.Set("appExternalUserId", "")
+	check := func(when string) {
+		e := login(t, user, "App-1-pw")
+		if e.Success != 1 || e.Data == nil {
+			t.Fatalf("%s: the app login was refused: %+v", when, e)
+		}
+		if k := claimsOf(t, e.Data.Token)["kind"]; k != "app_user" {
+			t.Errorf("%s: kind %v, want app_user", when, k)
+		}
+	}
+	check("today")
+	restore := models.SetHashOnlyForTest(true)
+	defer restore()
+	check("after the switch, before the UPDATE")
+	run(t, "UPDATE external_user SET password = '' WHERE id = ?", id)
+	check("after step 1e")
 }
 
 func TestAWrongPasswordOrUsernameIsRefused(t *testing.T) {
-	_, user := credential(t, "Right-pw-3", nil)
-	for _, c := range [][2]string{{user, "wrong"}, {user, ""}, {"nobody-" + user, "Right-pw-3"}} {
-		if e := login(t, c[0], c[1]); e.Success != 0 || e.Message != "Invalid username or password" {
+	alerts := models.CaptureHashRefusalAlertsForTest()
+	defer alerts.Restore()
+	id, user := credential(t, "Right-pw-3", bcryptOf(t, "Right-pw-3"))
+	for _, c := range [][2]string{{user, "wrong"}, {user, ""}, {user, "Right-pw-3x"}, {"nobody-" + user, "Right-pw-3"}} {
+		if e := login(t, c[0], c[1]); !refusedAsToday(e) {
 			t.Errorf("%q/%q: %+v, want today's refusal", c[0], c[1], e)
 		}
 	}
-}
-
-// Notion 999, as in external-api: blanking the plain text disables a credential, whatever is sent
-// (no field at all included). The refusal is logged, so it can't pass for a wrong password.
-func TestABlankedPlaintextLogsNothingIn(t *testing.T) {
-	for _, blank := range []string{"", "   "} {
-		id, user := credential(t, blank, nil)
-		for _, sent := range []string{"", " ", blank} {
-			if e := login(t, user, sent); e.Success != 0 {
-				t.Errorf("stored %q, sent %q: logged in", blank, sent)
-			}
-		}
-		if e := loginWithoutPassword(t, user); e.Success != 0 {
-			t.Errorf("stored %q, no password field: logged in", blank)
-		}
-		if !logged(t, fmt.Sprintf("token login refused: external_user=%d app=base_api: blanked plain text", id)) {
-			t.Errorf("stored %q: the refusal was not logged", blank)
-		}
+	if alerts.Contains(fmt.Sprintf("external_user=%d ", id)) {
+		t.Error("a plain wrong password was alerted (only one the plain text would accept is)")
 	}
 }
 
-// A database without schoolaid-admin's password_hash migration: the route works as before, and
-// says it can't tell, not a spurious read warning.
-func TestWithoutThePasswordHashColumn(t *testing.T) {
-	id, user := credential(t, "Old-schema-pw", nil)
+// Without schoolaid-admin's password_hash column nothing can decide: refused, and said why.
+func TestWithoutThePasswordHashColumnNobodyLogsIn(t *testing.T) {
+	_, user := credential(t, "Old-schema-pw", bcryptOf(t, "Old-schema-pw"))
 	run(t, "ALTER TABLE external_user RENAME COLUMN password_hash TO password_hash_away")
 	defer run(t, "ALTER TABLE external_user RENAME COLUMN password_hash_away TO password_hash")
-	if e := login(t, user, "Old-schema-pw"); e.Success != 1 {
+	if e := login(t, user, "Old-schema-pw"); !refusedAsToday(e) {
 		t.Errorf("without password_hash: %+v", e)
 	}
-	if !logged(t, line(id, "exact", "unknown")) {
-		t.Error("no transition line without the column")
+	if !logged(t, "token login: credential not read: ") {
+		t.Error("the failed read was not logged")
 	}
-	if logged(t, fmt.Sprintf("password hash not read: external_user=%d ", id)) {
-		t.Error("a missing column was logged as a read failure (1054 not recognised)")
+}
+
+// After PR 5 the plain-text column may go: the login must not need it, and a refusal must not
+// break on it either.
+func TestWithoutThePlainTextColumnTheHashStillDecides(t *testing.T) {
+	alerts := models.CaptureHashRefusalAlertsForTest()
+	defer alerts.Restore()
+	id, user := credential(t, "No-column-pw", bcryptOf(t, "No-column-pw"))
+	run(t, "ALTER TABLE external_user RENAME COLUMN password TO password_away")
+	defer run(t, "ALTER TABLE external_user RENAME COLUMN password_away TO password")
+	if e := login(t, user, "No-column-pw"); e.Success != 1 {
+		t.Errorf("without the plain-text column: %+v", e)
+	}
+	if e := login(t, user, "Wrong-no-column"); !refusedAsToday(e) {
+		t.Errorf("without the plain-text column, a wrong password: %+v", e)
+	}
+	if alerts.Contains(fmt.Sprintf("external_user=%d ", id)) || logged(t, fmt.Sprintf("plain text not read: external_user=%d ", id)) {
+		t.Error("a missing plain-text column was alerted or logged as a read failure (1054 not recognised)")
 	}
 }
 
@@ -259,48 +385,80 @@ func run(t *testing.T, q string, args ...interface{}) {
 	}
 }
 
-// qa-1: bcrypt (~50ms of CPU) runs only for an exact spelling, at most once per credential and
-// stored hash: the services importing this route have no login limiter of their own. A
-// collation-only spelling can't match a hash of the stored spelling, so it needs no bcrypt.
-func TestBcryptRunsOncePerCredentialAndHash(t *testing.T) {
+// qa-1: a right password's bcrypt (~50ms of CPU) runs once per credential, password and hash (the
+// apps' shared credential logs in all day). A wrong one runs every time (qa-1 on #10: a cached
+// refusal answered faster, an oracle), bounded by the slots.
+func TestBcryptRunsOncePerCredentialPasswordAndHash(t *testing.T) {
 	id, user := credential(t, "Loop-pw", bcryptOf(t, "Loop-pw"))
 	for i := 0; i < 3; i++ {
-		login(t, user, "Loop-pw")
-	}
-	for i := 1; i <= 4; i++ {
-		login(t, user, "LOOP-PW"+strings.Repeat(" ", i))
+		if e := login(t, user, "Loop-pw"); e.Success != 1 {
+			t.Fatalf("login %d: %+v", i, e)
+		}
 	}
 	if n := models.TransitionBcryptRunsForTest(id); n != 1 {
-		t.Errorf("bcrypt ran %d times for 3 exact + 4 collation logins, want 1", n)
+		t.Errorf("bcrypt ran %d times for 3 logins with the same password, want 1", n)
 	}
-	if !logged(t, line(id, "collation", "no")) {
-		t.Error("the collation logins lost their verdict")
+	for i := 0; i < 3; i++ {
+		login(t, user, "Loop-wrong")
 	}
-	// A new stored hash (support set a new password) is a new verdict.
+	if n := models.TransitionBcryptRunsForTest(id); n != 4 {
+		t.Errorf("bcrypt ran %d times after 3 identical wrong passwords, want 4 (each wrong one runs)", n)
+	}
+	// A wrong password never displaces the remembered yes (the apps' shared credential): the right
+	// one after a wrong one logs in with no bcrypt, and a wrong one after it is still refused.
+	if e := login(t, user, "Loop-pw"); e.Success != 1 {
+		t.Errorf("the right password after a wrong one: %+v", e)
+	}
+	if e := login(t, user, "Loop-wrong"); !refusedAsToday(e) {
+		t.Errorf("a wrong password after the right one: %+v", e)
+	}
+	login(t, user, "Loop-other-wrong")
+	if e := login(t, user, "Loop-pw"); e.Success != 1 {
+		t.Errorf("the right password after two wrong ones: %+v", e)
+	}
+	if n := models.TransitionBcryptRunsForTest(id); n != 6 {
+		t.Errorf("bcrypt ran %d times (right x3, wrong x3, right, wrong, other wrong, right), want 6: 7 means a wrong guess evicted the yes", n)
+	}
+	// A new stored hash (a reset) is a new verdict: the old password is refused.
 	run(t, "UPDATE external_user SET password_hash = ? WHERE id = ?", *bcryptOf(t, "Other-pw"), id)
-	login(t, user, "Loop-pw")
-	if n := models.TransitionBcryptRunsForTest(id); n != 2 {
-		t.Errorf("after a new hash, bcrypt ran %d times in all, want 2", n)
+	if e := login(t, user, "Loop-pw"); !refusedAsToday(e) {
+		t.Errorf("the old password after a new hash: %+v", e)
 	}
 }
 
-// qa-1: no secret material in any token-route line: not the sent password, not the stored plain
-// text, not the hash.
-func TestNoSecretMaterialInTheLog(t *testing.T) {
+// qa-1 and the TL: no secret material in any token-route line or alert: not the sent password, not
+// the stored plain text, not the hash, not the credential's token, not the minted JWT.
+func TestNoSecretMaterialInTheLogOrAlerts(t *testing.T) {
+	alerts := models.CaptureHashRefusalAlertsForTest()
+	defer alerts.Restore()
 	stored, sent := "Secret-Stored-Pw-9", "SECRET-STORED-PW-9 "
 	hash := bcryptOf(t, stored)
 	_, user := credential(t, stored, hash)
-	login(t, user, stored)
+	dbToken := fmt.Sprintf("db-token-%d", seq)
+	e := login(t, user, stored)
+	if e.Success != 1 || e.Data == nil {
+		t.Fatalf("the right password: %+v", e)
+	}
 	login(t, user, sent)
 	login(t, user, "Wrong-Secret-9")
-	blankId, blankUser := credential(t, "   ", nil)
-	_ = blankId
+	_, staleUser := credential(t, "Stale-Secret-9", bcryptOf(t, "Older-Secret-9"))
+	staleToken := fmt.Sprintf("db-token-%d", seq)
+	login(t, staleUser, "Stale-Secret-9")
+	_, noHashUser := credential(t, "NoHash-Secret-9", nil)
+	noHashToken := fmt.Sprintf("db-token-%d", seq)
+	login(t, noHashUser, "NoHash-Secret-9")
+	_, blankUser := credential(t, "   ", nil)
 	login(t, blankUser, "Blank-Secret-9")
+	if len(alerts.All()) < 3 {
+		t.Fatalf("%d alerts, want the 3 refusals the plain text would have accepted: the check below would prove nothing", len(alerts.All()))
+	}
 	logs.GetBeeLogger().Flush()
 	b, _ := os.ReadFile(logFile)
-	for _, secret := range []string{stored, strings.TrimSpace(sent), "Wrong-Secret-9", "Blank-Secret-9", *hash, (*hash)[7:29]} {
-		if strings.Contains(strings.ToLower(string(b)), strings.ToLower(secret)) {
-			t.Errorf("the log holds secret material (%d chars)", len(secret))
+	written := strings.ToLower(string(b) + "\n" + strings.Join(alerts.All(), "\n"))
+	for _, secret := range []string{stored, strings.TrimSpace(sent), "Wrong-Secret-9", "Stale-Secret-9", "Older-Secret-9", "NoHash-Secret-9", "Blank-Secret-9",
+		*hash, (*hash)[7:29], dbToken, staleToken, noHashToken, e.Data.Token} {
+		if strings.Contains(written, strings.ToLower(secret)) {
+			t.Errorf("the log or an alert holds secret material (%d chars)", len(secret))
 		}
 	}
 }
@@ -348,7 +506,7 @@ func TestTheLoginLineSaysWhereItCameFrom(t *testing.T) {
 		if e := loginFrom(t, user, "From-pw", c.xff, c.remote); e.Success != 1 {
 			t.Fatalf("%s: %+v", c.name, e)
 		}
-		if !logged(t, line(id, "exact", "yes")+" from="+c.want+" user=") {
+		if !logged(t, okLine(id)+" from="+c.want+" user=") {
 			t.Errorf("%s: no line with from=%s", c.name, c.want)
 		}
 	}
@@ -367,12 +525,12 @@ func TestAMalformedKnownSourceIsIgnored(t *testing.T) {
 	defer models.ResetTokenSourcesForTest()
 	id, user := credential(t, "Malformed-pw", bcryptOf(t, "Malformed-pw"))
 	loginFrom(t, user, "Malformed-pw", "198.51.100.10", "10.0.3.4:4431")
-	if !logged(t, line(id, "exact", "yes")+" from=external user=") {
+	if !logged(t, okLine(id)+" from=external user=") {
 		t.Error("an entry with a bad label was used")
 	}
 	id2, user2 := credential(t, "Malformed-pw-2", bcryptOf(t, "Malformed-pw-2"))
 	loginFrom(t, user2, "Malformed-pw-2", "198.51.100.9", "10.0.3.4:4431")
-	if !logged(t, line(id2, "exact", "yes")+" from=good user=") {
+	if !logged(t, okLine(id2)+" from=good user=") {
 		t.Error("a good entry next to bad ones was dropped")
 	}
 }
@@ -392,7 +550,7 @@ func TestTwoForwardedForLinesUseTheLastLinesRightmostHop(t *testing.T) {
 	r.RemoteAddr = "10.0.3.4:4431"
 	w := httptest.NewRecorder()
 	beego.BeeApp.Handlers.ServeHTTP(w, r)
-	if !logged(t, line(id, "exact", "yes")+" from=external user=") {
+	if !logged(t, okLine(id)+" from=external user=") {
 		t.Error("the first X-Forwarded-For line (client-controlled) decided the source")
 	}
 }
@@ -405,12 +563,12 @@ func TestKnownSourcesTrimSpacesAndLogWhatTheyIgnore(t *testing.T) {
 	defer models.ResetTokenSourcesForTest()
 	id, user := credential(t, "Trim-pw", bcryptOf(t, "Trim-pw"))
 	loginFrom(t, user, "Trim-pw", "198.51.100.7", "10.0.3.4:4431")
-	if !logged(t, line(id, "exact", "yes")+" from=nat user=") {
+	if !logged(t, okLine(id)+" from=nat user=") {
 		t.Error("a source with spaces around = was dropped")
 	}
 	id2, user2 := credential(t, "Trim-pw-2", bcryptOf(t, "Trim-pw-2"))
 	loginFrom(t, user2, "Trim-pw-2", "203.0.113.5", "10.0.3.4:4431")
-	if !logged(t, line(id2, "exact", "yes")+" from=old-box user=") {
+	if !logged(t, okLine(id2)+" from=old-box user=") {
 		t.Error("a source with a space after = was dropped")
 	}
 	for _, i := range []string{"3", "4"} {
@@ -472,7 +630,7 @@ func TestTheLoginLineCarriesTheClaimedUserAndAKeyedSource(t *testing.T) {
 	} {
 		id, user := credential(t, "Src-pw", bcryptOf(t, "Src-pw"))
 		loginAs(t, user, "Src-pw", c.userID, c.xff, c.remote)
-		if !logged(t, line(id, "exact", "yes")+" from=") || !logged(t, c.want) {
+		if !logged(t, okLine(id)+" from=") || !logged(t, c.want) {
 			t.Errorf("%s: no line ending %q", c.name, strings.TrimSpace(c.want))
 		}
 	}
@@ -493,7 +651,7 @@ func TestWithoutAUsableKeyTheSourceIsUnkeyed(t *testing.T) {
 		models.ResetTokenSourcesForTest()
 		id, user := credential(t, "Unkeyed-pw", bcryptOf(t, "Unkeyed-pw"))
 		loginAs(t, user, "Unkeyed-pw", "5", "198.51.100.9", "10.0.3.4:4431")
-		if !logged(t, line(id, "exact", "yes")+" from=external user=5 src=unkeyed client=pre-header\n") {
+		if !logged(t, okLine(id)+" from=external user=5 src=unkeyed client=pre-header\n") {
 			t.Errorf("key %q (%d chars): src was not unkeyed", key, len(key))
 		}
 	}
@@ -534,7 +692,7 @@ func TestTheLoginLineSaysWhichAppBuild(t *testing.T) {
 		}
 		r.RemoteAddr = "10.0.3.4:4431"
 		beego.BeeApp.Handlers.ServeHTTP(httptest.NewRecorder(), r)
-		if !logged(t, line(id, "exact", "yes")+" from=") || !logged(t, c.want) {
+		if !logged(t, okLine(id)+" from=") || !logged(t, c.want) {
 			t.Errorf("%s: no line ending %q", c.name, strings.TrimSpace(c.want))
 		}
 	}
@@ -581,5 +739,164 @@ func TestOneSourceAskingForManyUsersIsAlerted(t *testing.T) {
 	loginAs(t, appUser, "Alert-app", "7021", "198.51.100.41", "10.0.3.4:4431")
 	if !logged(t, want) {
 		t.Fatal("no alert at 21 distinct users from one source")
+	}
+}
+
+// loginStatus is a login's HTTP status and envelope.
+func loginStatus(t *testing.T, username, password string) (int, envelope) {
+	t.Helper()
+	form := url.Values{"username": {username}, "password": {password}}
+	r := httptest.NewRequest("POST", "/token", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	beego.BeeApp.Handlers.ServeHTTP(w, r)
+	var e envelope
+	if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil {
+		t.Fatalf("POST /token: %d %q", w.Code, w.Body.String())
+	}
+	return w.Code, e
+}
+
+// Adversarial review: with every bcrypt slot taken (a flood), a login that needs bcrypt is refused
+// as busy (503) within the wait, never queued without end; a remembered yes needs no slot; once a
+// slot frees, logins work again.
+func TestAFullBcryptQueueAnswersBusyInsteadOfWaiting(t *testing.T) {
+	_, warm := credential(t, "Warm-pw", bcryptOf(t, "Warm-pw"))
+	if e := login(t, warm, "Warm-pw"); e.Success != 1 {
+		t.Fatalf("warm-up: %+v", e)
+	}
+	_, cold := credential(t, "Cold-pw", bcryptOf(t, "Cold-pw"))
+	release := models.HoldBcryptSlotsForTest()
+	released := false
+	defer func() {
+		if !released {
+			release()
+		}
+	}()
+	// A login that waits without bound must fail here, not hang the suite until go test's timeout.
+	within := func(what string, f func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { defer close(done); f() }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s still waiting after 5s with every slot taken: the wait is not bounded", what)
+		}
+	}
+	var code int
+	var e envelope
+	within("a cold login", func() { code, e = loginStatus(t, cold, "Cold-pw") })
+	if code != 503 || e.Success != 0 || e.Message != "busy" {
+		t.Errorf("cold login with every slot taken: %d %+v, want 503 busy", code, e)
+	}
+	var unknownCode int
+	within("an unknown username", func() { unknownCode, _ = loginStatus(t, "nobody-at-all", "x") })
+	if unknownCode != 503 {
+		t.Errorf("an unknown username with every slot taken: %d, want 503 (its dummy bcrypt needs a slot too)", unknownCode)
+	}
+	if e := login(t, warm, "Warm-pw"); e.Success != 1 {
+		t.Errorf("a remembered yes needed a slot: %+v", e)
+	}
+	release()
+	released = true
+	if e := login(t, cold, "Cold-pw"); e.Success != 1 {
+		t.Errorf("after the slots freed: %+v", e)
+	}
+}
+
+// bcrypt reads only 72 bytes: a longer password sharing the first 72 must not log in.
+func TestAPasswordOver72BytesIsRefused(t *testing.T) {
+	stored := strings.Repeat("a", 72)
+	_, user := credential(t, stored, bcryptOf(t, stored))
+	defer models.SetHashOnlyForTest(true)()
+	if e := login(t, user, stored+"ATTACKER"); !refusedAsToday(e) {
+		t.Errorf("72 bytes + more: %+v", e)
+	}
+	if e := login(t, user, stored); e.Success != 1 {
+		t.Errorf("exactly 72 bytes: %+v", e)
+	}
+}
+
+// A hash bcrypt can't use (garbage, or a cost that would hold a slot for seconds) is refused with
+// no bcrypt, logged and alerted as unusable, not as a wrong password.
+func TestAnUnusableHashIsRefusedWithoutBcrypt(t *testing.T) {
+	alerts := models.CaptureHashRefusalAlertsForTest()
+	defer alerts.Restore()
+	h13, err := bcrypt.GenerateFromPassword([]byte("Costly-pw"), 13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ plain, hash string }{{"Garbage-pw", "not-a-bcrypt-hash"}, {"Costly-pw", string(h13)}} {
+		hash := c.hash
+		id, user := credential(t, c.plain, &hash)
+		if e := login(t, user, c.plain); !refusedAsToday(e) {
+			t.Errorf("%s: %+v", c.plain, e)
+		}
+		if n := models.TransitionBcryptRunsForTest(id); n != 0 {
+			t.Errorf("%s: bcrypt ran %d times on an unusable hash", c.plain, n)
+		}
+		before := models.DummyBcryptRunsForTest()
+		login(t, user, c.plain)
+		if n := models.DummyBcryptRunsForTest() - before; n != 1 {
+			t.Errorf("%s: %d dummy bcrypts for a refusal on an unusable hash, want 1 (it must take a real refusal's time)", c.plain, n)
+		}
+		if !logged(t, refusedLine(id, "unusable password hash")) || !alerts.Contains(fmt.Sprintf("(external_user=%d app=base_api reason=unusable_hash ", id)) {
+			t.Errorf("%s: not logged and alerted as unusable", c.plain)
+		}
+	}
+}
+
+// Adversarial review: an unknown username and a hashless one cost a bcrypt like a wrong password,
+// so the time doesn't say which usernames exist or are disabled.
+func TestUnknownAndHashlessUsernamesSpendABcrypt(t *testing.T) {
+	_, hashless := credential(t, "Hashless-pw", nil)
+	before := models.DummyBcryptRunsForTest()
+	login(t, "nobody-"+hashless, "x")
+	login(t, hashless, "Hashless-pw")
+	if n := models.DummyBcryptRunsForTest() - before; n != 2 {
+		t.Errorf("%d dummy bcrypts for an unknown and a hashless username, want 2", n)
+	}
+}
+
+// One alert per credential and reason per hour: a flood of variants can't burn the Sentry quota
+// or bury another credential's alert. The refusal lines say where the login came from.
+func TestAlertsAreOncePerCredentialAndReason(t *testing.T) {
+	alerts := models.CaptureHashRefusalAlertsForTest()
+	defer alerts.Restore()
+	id, user := credential(t, "Flood-pw", bcryptOf(t, "Flood-pw"))
+	other, otherUser := credential(t, "Other-flood-pw", bcryptOf(t, "Other-flood-pw"))
+	for _, sent := range []string{"FLOOD-PW", "flood-pw", "Flood-pw ", "FLOOD-pw"} {
+		login(t, user, sent)
+	}
+	login(t, otherUser, "OTHER-FLOOD-PW")
+	if n := alerts.Count(fmt.Sprintf("(external_user=%d app=base_api reason=mismatch ", id)); n != 1 {
+		t.Errorf("%d alerts for 4 variants of one credential, want 1", n)
+	}
+	if n := alerts.Count(fmt.Sprintf("(external_user=%d app=base_api reason=mismatch ", other)); n != 1 {
+		t.Errorf("another credential's alert: %d, want 1", n)
+	}
+	if !alerts.Contains("from=") || !alerts.Contains(" src=") || !alerts.Contains(" client=") {
+		t.Error("the alert doesn't say where the login came from")
+	}
+}
+
+// qa-1 on #10 (F1): no refusal of a known username may answer faster than a bcrypt, or one request
+// tells it from an unknown one. Each path spends one: an empty password and an unusable hash the
+// dummy, a wrong password (repeated or not) the real one.
+func TestEveryRefusalOfAKnownUsernameSpendsABcrypt(t *testing.T) {
+	id, user := credential(t, "Oracle-pw", bcryptOf(t, "Oracle-pw"))
+	dummy := func(f func()) int64 { before := models.DummyBcryptRunsForTest(); f(); return models.DummyBcryptRunsForTest() - before }
+	real := func(f func()) int64 { before := models.TransitionBcryptRunsForTest(id); f(); return models.TransitionBcryptRunsForTest(id) - before }
+	if n := dummy(func() { login(t, user, "") }); n != 1 {
+		t.Errorf("an empty password: %d dummy bcrypts, want 1", n)
+	}
+	if n := real(func() { login(t, user, "Oracle-wrong"); login(t, user, "Oracle-wrong") }); n != 2 {
+		t.Errorf("the same wrong password twice: %d bcrypts, want 2 (a cached refusal is an oracle)", n)
+	}
+	garbage := "not-a-bcrypt-hash"
+	_, unusable := credential(t, "Oracle-garbage-pw", &garbage)
+	if n := dummy(func() { login(t, unusable, "Oracle-garbage-pw") }); n != 1 {
+		t.Errorf("an unusable hash: %d dummy bcrypts, want 1", n)
 	}
 }

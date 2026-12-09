@@ -1,6 +1,7 @@
 package controllers
 
 import (
+    "errors"
     "github.com/BenMz/base_api/app"
     "github.com/BenMz/base_api/models"
     beego "github.com/beego/beego/v2/server/web"
@@ -18,7 +19,7 @@ func (c *AuthController) Post() {
     username := c.GetString("username");
     password := c.GetString("password");
 
-    // The plain text still decides during PR 5's transition (models/tokenlogin.go).
+    // password_hash decides (PR 5 step 1a, models/tokenlogin.go); the plain text never does.
     claimedUser, _ := c.GetInt64("user_id")
     src, client := models.TokenSourceTag(c.Ctx.Request), models.AppClientTag(c.Ctx.Request.Header)
     credentialID, dbToken, ok, err := models.MatchTokenLogin(username, password, models.ClassifyTokenSource(c.Ctx.Request), src, client, claimedUser)
@@ -28,7 +29,11 @@ func (c *AuthController) Post() {
         Message: "unknown_error",
     }
 
-    if err != nil || !ok {
+    if errors.Is(err, models.ErrLoginBusy) {
+        // every bcrypt slot busy (a flood): try again shortly, not "wrong password"
+        c.Ctx.Output.SetStatus(503)
+        response.Message = "busy";
+    } else if err != nil || !ok {
         response.Message = "Invalid username or password";
     } else {
         response.Success = 1;

@@ -5,8 +5,9 @@ import (
 )
 
 // ExternalUser is an integrator credential. The plain-text password is deliberately not mapped
-// (Notion 999, PR 5): only the token route reads it (MatchTokenLogin), so the contract step can
-// drop the column without breaking GetExternalUser.
+// (Notion 999, PR 5): only the token route reads it, and only to alert on a refusal it would have
+// accepted (MatchTokenLogin), so step 1e can empty it and the contract step drop it without
+// breaking GetExternalUser or the login.
 type ExternalUser struct {
 	Id         int64  `orm:"auto"`
 	Name      string `orm:"size(30)"`
