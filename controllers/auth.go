@@ -18,7 +18,7 @@ func (c *AuthController) Post() {
     username := c.GetString("username");
     password := c.GetString("password");
 
-    // The plain text still decides during PR 5's transition (models/tokenlogin.go).
+    // password_hash decides (PR 5 step 1a, models/tokenlogin.go); the plain text never does.
     claimedUser, _ := c.GetInt64("user_id")
     src, client := models.TokenSourceTag(c.Ctx.Request), models.AppClientTag(c.Ctx.Request.Header)
     credentialID, dbToken, ok, err := models.MatchTokenLogin(username, password, models.ClassifyTokenSource(c.Ctx.Request), src, client, claimedUser)
