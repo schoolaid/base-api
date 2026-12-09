@@ -112,3 +112,24 @@ func TestBcryptSlotsWaiterCapAndRelease(t *testing.T) {
 }
 
 func waitersNow() int64 { return atomic.LoadInt64(&bcryptWaiters) }
+
+// qa-1 on #10 (F2): only a true value turns step 1e's switch on; "false", "0" or a typo never does.
+func TestTheHashOnlySwitchTakesOnlyATrueValue(t *testing.T) {
+	cases := []struct {
+		v         string
+		on, valid bool
+	}{
+		{"1", true, true}, {"true", true, true}, {"TRUE", true, true}, {" yes ", true, true}, {"On", true, true},
+		{"", false, true}, {"0", false, true}, {"false", false, true}, {"False", false, true}, {"no", false, true}, {"off", false, true},
+		{"enabled", false, false}, {"2", false, false}, {"tru", false, false}, {"y", false, false},
+	}
+	for _, c := range cases {
+		if on, valid := parseHashOnly(c.v); on != c.on || valid != c.valid {
+			t.Errorf("%q: on=%v valid=%v, want %v %v", c.v, on, valid, c.on, c.valid)
+		}
+		t.Setenv(hashOnlyEnv, c.v)
+		if got := hashOnly(); got != c.on {
+			t.Errorf("%s=%q: hashOnly()=%v, want %v", hashOnlyEnv, c.v, got, c.on)
+		}
+	}
+}

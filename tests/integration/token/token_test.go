@@ -385,8 +385,9 @@ func run(t *testing.T, q string, args ...interface{}) {
 	}
 }
 
-// qa-1: bcrypt (~50ms of CPU) runs at most once per credential, sent password and stored hash:
-// the services importing this route have no login limiter of their own.
+// qa-1: a right password's bcrypt (~50ms of CPU) runs once per credential, password and hash (the
+// apps' shared credential logs in all day). A wrong one runs every time (qa-1 on #10: a cached
+// refusal answered faster, an oracle), bounded by the slots.
 func TestBcryptRunsOncePerCredentialPasswordAndHash(t *testing.T) {
 	id, user := credential(t, "Loop-pw", bcryptOf(t, "Loop-pw"))
 	for i := 0; i < 3; i++ {
@@ -400,8 +401,8 @@ func TestBcryptRunsOncePerCredentialPasswordAndHash(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		login(t, user, "Loop-wrong")
 	}
-	if n := models.TransitionBcryptRunsForTest(id); n != 2 {
-		t.Errorf("bcrypt ran %d times after 3 identical wrong passwords, want 2", n)
+	if n := models.TransitionBcryptRunsForTest(id); n != 4 {
+		t.Errorf("bcrypt ran %d times after 3 identical wrong passwords, want 4 (each wrong one runs)", n)
 	}
 	// A wrong password never displaces the remembered yes (the apps' shared credential): the right
 	// one after a wrong one logs in with no bcrypt, and a wrong one after it is still refused.
@@ -415,8 +416,8 @@ func TestBcryptRunsOncePerCredentialPasswordAndHash(t *testing.T) {
 	if e := login(t, user, "Loop-pw"); e.Success != 1 {
 		t.Errorf("the right password after two wrong ones: %+v", e)
 	}
-	if n := models.TransitionBcryptRunsForTest(id); n != 3 {
-		t.Errorf("bcrypt ran %d times (right x3, wrong x3, right, wrong, other wrong, right), want 3: a wrong guess evicted the yes", n)
+	if n := models.TransitionBcryptRunsForTest(id); n != 6 {
+		t.Errorf("bcrypt ran %d times (right x3, wrong x3, right, wrong, other wrong, right), want 6: 7 means a wrong guess evicted the yes", n)
 	}
 	// A new stored hash (a reset) is a new verdict: the old password is refused.
 	run(t, "UPDATE external_user SET password_hash = ? WHERE id = ?", *bcryptOf(t, "Other-pw"), id)
@@ -835,6 +836,11 @@ func TestAnUnusableHashIsRefusedWithoutBcrypt(t *testing.T) {
 		if n := models.TransitionBcryptRunsForTest(id); n != 0 {
 			t.Errorf("%s: bcrypt ran %d times on an unusable hash", c.plain, n)
 		}
+		before := models.DummyBcryptRunsForTest()
+		login(t, user, c.plain)
+		if n := models.DummyBcryptRunsForTest() - before; n != 1 {
+			t.Errorf("%s: %d dummy bcrypts for a refusal on an unusable hash, want 1 (it must take a real refusal's time)", c.plain, n)
+		}
 		if !logged(t, refusedLine(id, "unusable password hash")) || !alerts.Contains(fmt.Sprintf("(external_user=%d app=base_api reason=unusable_hash ", id)) {
 			t.Errorf("%s: not logged and alerted as unusable", c.plain)
 		}
@@ -872,5 +878,25 @@ func TestAlertsAreOncePerCredentialAndReason(t *testing.T) {
 	}
 	if !alerts.Contains("from=") || !alerts.Contains(" src=") || !alerts.Contains(" client=") {
 		t.Error("the alert doesn't say where the login came from")
+	}
+}
+
+// qa-1 on #10 (F1): no refusal of a known username may answer faster than a bcrypt, or one request
+// tells it from an unknown one. Each path spends one: an empty password and an unusable hash the
+// dummy, a wrong password (repeated or not) the real one.
+func TestEveryRefusalOfAKnownUsernameSpendsABcrypt(t *testing.T) {
+	id, user := credential(t, "Oracle-pw", bcryptOf(t, "Oracle-pw"))
+	dummy := func(f func()) int64 { before := models.DummyBcryptRunsForTest(); f(); return models.DummyBcryptRunsForTest() - before }
+	real := func(f func()) int64 { before := models.TransitionBcryptRunsForTest(id); f(); return models.TransitionBcryptRunsForTest(id) - before }
+	if n := dummy(func() { login(t, user, "") }); n != 1 {
+		t.Errorf("an empty password: %d dummy bcrypts, want 1", n)
+	}
+	if n := real(func() { login(t, user, "Oracle-wrong"); login(t, user, "Oracle-wrong") }); n != 2 {
+		t.Errorf("the same wrong password twice: %d bcrypts, want 2 (a cached refusal is an oracle)", n)
+	}
+	garbage := "not-a-bcrypt-hash"
+	_, unusable := credential(t, "Oracle-garbage-pw", &garbage)
+	if n := dummy(func() { login(t, unusable, "Oracle-garbage-pw") }); n != 1 {
+		t.Errorf("an unusable hash: %d dummy bcrypts, want 1", n)
 	}
 }

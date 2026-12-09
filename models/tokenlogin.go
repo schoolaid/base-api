@@ -91,11 +91,18 @@ func MatchTokenLogin(username, password, from, src, client string, claimedUser i
 	}
 	hash := *row.PasswordHash
 	if cost, err := bcrypt.Cost([]byte(hash)); err != nil || cost < minBcryptCost || cost > maxBcryptCost {
+		// The dummy keeps the time a real refusal's (qa-1 on #10: no path may answer faster).
+		if err := dummyBcrypt(password); err != nil {
+			return 0, "", false, err
+		}
 		refusalLine(row.Id, "token login refused: external_user=%d app=%s: unusable password hash (%s)", row.Id, app, where)
 		alert(row.Id, "unusable_hash", fmt.Sprintf("token login refused: unusable password hash (external_user=%d app=%s reason=unusable_hash %s)", row.Id, app, where))
 		return 0, "", false, nil
 	}
 	if password == "" {
+		if err := dummyBcrypt(password); err != nil {
+			return 0, "", false, err
+		}
 		refusalLine(row.Id, "token login refused: external_user=%d app=%s: wrong password (%s)", row.Id, app, where)
 		return 0, "", false, nil
 	}
@@ -139,8 +146,32 @@ const (
 	hashOnlyEnv      = "TOKEN_LOGIN_HASH_ONLY"
 )
 
-// hashOnly: step 1e's switch (any non-blank value). A variable so tests can flip it.
-var hashOnly = func() bool { return strings.TrimSpace(os.Getenv(hashOnlyEnv)) != "" }
+// hashOnly: step 1e's switch. Only a true value turns it on (1, true, yes, on; any case);
+// anything else, "false", "0" or a typo included, is the default mode and a Warn line (qa-1 on
+// #10: "false" must never mean on). A variable so tests can flip it.
+var hashOnly = func() bool {
+	on, valid := parseHashOnly(os.Getenv(hashOnlyEnv))
+	if !valid {
+		hashOnlyWarnOnce.Do(func() {
+			logs.Warn("token login: %s has a value that is not a true one (1, true, yes, on): the default mode (hash and plain text) stays", hashOnlyEnv)
+		})
+	}
+	return on
+}
+
+var hashOnlyWarnOnce sync.Once
+
+// parseHashOnly: on for a true value; valid is false for a non-empty value that isn't one of the
+// known true or false spellings.
+func parseHashOnly(v string) (on, valid bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "", "0", "false", "no", "off":
+		return false, true
+	}
+	return false, false
+}
 
 func loginMode() string {
 	if hashOnly() {
@@ -212,8 +243,10 @@ func errorClass(err error) string {
 //
 // A "yes" is remembered per credential (by a fingerprint of password and hash, never the value)
 // and a "no" can never displace it: the apps' shared credential keeps its cached yes however many
-// wrong guesses arrive. The last "no" is remembered apart, so a repeated wrong password costs no
-// bcrypt. Concurrent misses for the same pair re-check after the slot, so they share one bcrypt.
+// wrong guesses arrive. A "no" is NOT remembered (qa-1 on #10): a cached refusal answered in a
+// fraction of a millisecond, which told a known username from an unknown one; every wrong password
+// costs a real bcrypt, as every unknown one costs the dummy. Concurrent misses for the same pair
+// re-check after the slot, so they share one bcrypt.
 func hashAccepts(id int64, password, hash string) (bool, error) {
 	fp := sha256.Sum256(append(append([]byte(password), 0), hash...))
 	if known, verdict := rememberedVerdict(id, fp); known {
@@ -230,7 +263,6 @@ func hashAccepts(id int64, password, hash string) (bool, error) {
 	runs, _ := bcryptRuns.LoadOrStore(id, new(int64))
 	atomic.AddInt64(runs.(*int64), 1)
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
-		refused.Store(id, fp)
 		return false, nil
 	}
 	accepted.Store(id, fp)
@@ -240,9 +272,6 @@ func hashAccepts(id int64, password, hash string) (bool, error) {
 func rememberedVerdict(id int64, fp [32]byte) (known, verdict bool) {
 	if v, ok := accepted.Load(id); ok && v.([32]byte) == fp {
 		return true, true
-	}
-	if v, ok := refused.Load(id); ok && v.([32]byte) == fp {
-		return true, false
 	}
 	return false, false
 }
@@ -285,7 +314,6 @@ func acquireBcryptSlot() (func(), error) {
 
 var (
 	accepted   sync.Map // int64 -> [32]byte: the fingerprint the hash accepted
-	refused    sync.Map // int64 -> [32]byte: the last fingerprint the hash refused
 	bcryptRuns sync.Map // int64 -> *int64 (tests)
 	dummyRuns  int64    // (tests)
 	dummyOnce  sync.Once
