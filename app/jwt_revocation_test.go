@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,8 +25,47 @@ import (
 // TestMain: the package's other tests (dual keys, minting, logs) parse kind-less tokens with no
 // database; they get an explicit "every credential is live" instead of relying on a recovered panic.
 func TestMain(m *testing.M) {
+	defaultCredentialLookup = reflect.ValueOf(credentialTokenLive).Pointer()
 	credentialTokenLive = func(int64, string) (bool, error) { return true, nil }
 	os.Exit(m.Run())
+}
+
+// defaultCredentialLookup: the lookup the package starts with, before TestMain's fake.
+var defaultCredentialLookup uintptr
+
+// The TL on #13: in production the read is the real one; only a test that calls the hook changes it.
+func TestTheDefaultCredentialLookupIsTheRealRead(t *testing.T) {
+	if defaultCredentialLookup != reflect.ValueOf(realCredentialTokenLive).Pointer() {
+		t.Error("the package's default credential lookup is not realCredentialTokenLive")
+	}
+}
+
+// Nothing but a _test.go file may call SetCredentialLookupForTest: a production caller would replace
+// the revocation check.
+func TestOnlyTestsCallTheLookupHook(t *testing.T) {
+	root := ".."
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && (d.Name() == "vendor" || strings.HasPrefix(d.Name(), ".")) && path != root {
+			return filepath.SkipDir
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(b), "SetCredentialLookupForTest(") && !strings.Contains(string(b), "func SetCredentialLookupForTest(") {
+			t.Errorf("%s calls SetCredentialLookupForTest outside a test", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 type fakeCredentials struct {
@@ -326,5 +366,24 @@ func TestRefusalLinesAreThrottledAndCarryNoTokenOrJWT(t *testing.T) {
 		if strings.Contains(written, secret) {
 			t.Errorf("the log holds secret material (%d chars)", len(secret))
 		}
+	}
+}
+
+// The exported hook a service's unit tests use: it replaces the read, forgets the cache, and its
+// restore puts the previous read back.
+func TestSetCredentialLookupForTest(t *testing.T) {
+	f := &fakeCredentials{live: map[string]bool{"42|db-token-live": true}}
+	withCredentials(t, f)
+	jwt := mint(t, "db-token-live", KindExternalUser)
+	if ok, _ := parseWith(jwt); !ok {
+		t.Fatal("control: the fake's live credential was refused")
+	}
+	restore := SetCredentialLookupForTest(func(int64, string) (bool, error) { return false, nil })
+	if ok, _ := parseWith(jwt); ok {
+		t.Error("the hook's lookup wasn't used (the cached answer was)")
+	}
+	restore()
+	if ok, _ := parseWith(jwt); !ok {
+		t.Error("restore didn't put the previous lookup back")
 	}
 }

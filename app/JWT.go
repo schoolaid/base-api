@@ -523,6 +523,24 @@ func resetCredentialCacheForTest() {
 // ResetCredentialCacheForTest forgets every cached credential answer (integration tests).
 func ResetCredentialCacheForTest() { resetCredentialCacheForTest() }
 
+// SetCredentialLookupForTest replaces the credential read (and forgets the cache) until the returned
+// restore is called. For a service's unit tests that put integrator JWTs through ParseJWT with no
+// database (positions-api's anonymous-write tests): without it the read fails, and an integrator's
+// token is answered as unavailable. Never call it outside a test.
+func SetCredentialLookupForTest(f func(eu int64, dbToken string) (bool, error)) (restore func()) {
+	credentialMu.Lock()
+	prev := credentialTokenLive
+	credentialTokenLive = f
+	credentialMu.Unlock()
+	resetCredentialCacheForTest()
+	return func() {
+		credentialMu.Lock()
+		credentialTokenLive = prev
+		credentialMu.Unlock()
+		resetCredentialCacheForTest()
+	}
+}
+
 type credentialLogCount struct {
 	last       time.Time
 	suppressed int
