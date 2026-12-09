@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BenMz/base_api/app"
 	"github.com/BenMz/base_api/controllers"
 	"github.com/BenMz/base_api/models"
 	"github.com/beego/beego/v2/client/orm"
@@ -548,5 +549,43 @@ func TestARefusedSubjectRotatesNothing(t *testing.T) {
 	_, _ = orm.NewOrm().Raw("SELECT COUNT(*) AS n FROM app_refresh_token WHERE user_id = 94").QueryRows(&rows)
 	if rows[0].N != 1 {
 		t.Fatalf("a refused refresh inserted a replacement: %d rows", rows[0].N)
+	}
+}
+
+// PR 5 step (2): a reset, disable or enable in schoolaid-admin rotates external_user.token. An
+// integrator's JWT minted before it is refused on every ApiController route (within the cache's
+// 30 s; the cache is reset here), not after its ≤24 h. The apps' JWTs are never looked up.
+func TestACutOffCredentialsJWTIsRefusedButTheAppsIsNot(t *testing.T) {
+	beego.Router("/probe-cutoff/:id", &probeController{})
+	app.ResetCredentialCacheForTest()
+	intID, integrator := credential(t, "Cutoff-int", bcryptOf(t, "Cutoff-int"))
+	appID := appCredential(t)
+	var appUser string
+	if err := orm.NewOrm().Raw("SELECT username FROM external_user WHERE id = ?", appID).QueryRow(&appUser); err != nil {
+		t.Fatal(err)
+	}
+	intTok := login(t, integrator, "Cutoff-int").Data.Token
+	appTok := login(t, appUser, "App-pw").Data.Token
+	call := func(tok string) int {
+		r := httptest.NewRequest("GET", "/probe-cutoff/5", nil)
+		r.Header.Set("Authorization", tok)
+		w := httptest.NewRecorder()
+		beego.BeeApp.Handlers.ServeHTTP(w, r)
+		return w.Code
+	}
+	if call(intTok) != 200 || call(appTok) != 200 {
+		t.Fatal("before the cut-off both tokens must be served")
+	}
+	run(t, "UPDATE external_user SET token = ? WHERE id = ?", fmt.Sprintf("rotated-%d", intID), intID)
+	run(t, "UPDATE external_user SET token = ? WHERE id = ?", fmt.Sprintf("rotated-app-%d", appID), appID)
+	app.ResetCredentialCacheForTest()
+	if code := call(intTok); code != 401 {
+		t.Errorf("an integrator's JWT after its credential was cut off: %d, want 401", code)
+	}
+	if !logged(t, fmt.Sprintf("jwt refused (credential revoked): eu=%d kind=external_user", intID)) {
+		t.Error("the refusal was not logged by credential")
+	}
+	if code := call(appTok); code != 200 {
+		t.Errorf("the apps' JWT was refused (%d): app tokens are never looked up", code)
 	}
 }

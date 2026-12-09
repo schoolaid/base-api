@@ -2,16 +2,20 @@ package app
 
 import(
     jwt "github.com/golang-jwt/jwt/v5"
+    "github.com/beego/beego/v2/client/orm"
     "github.com/beego/beego/v2/core/logs"
     beego "github.com/beego/beego/v2/server/web"
     "github.com/beego/beego/v2/server/web/context"
+    "crypto/sha256"
     "encoding/json"
     "errors"
+    "fmt"
     "strconv"
     "strings"
     "sync"
     "time"
-    // "fmt"
+
+    "github.com/go-sql-driver/mysql"
 )
 
 func hasExpiredJWT(exp string) bool{
@@ -314,11 +318,122 @@ func ParseJWT(ctx *context.Context) (bool, int64, string) {
 		return false, 0, "Token has expired"
 	}
 	// kind / eu: optional (tokens minted before them have neither); read, never required.
-	if kind, ok := claims["kind"].(string); ok {
+	kind, _ := claims["kind"].(string)
+	eu, _ := claims["eu"].(float64)
+	if !credentialStillLive(kind, int64(eu), claims) {
+		return false, 0, "Invalid Token"
+	}
+	if kind != "" {
 		ctx.Input.SetData(CtxTokenKind, kind)
 	}
-	if eu, ok := claims["eu"].(float64); ok {
+	if _, ok := claims["eu"].(float64); ok {
 		ctx.Input.SetData(CtxTokenCredential, int64(eu))
 	}
 	return true, userId, "Success"
+}
+
+// credentialStillLive: PR 5 step (2), Notion 424c. schoolaid-admin's reset, disable and enable
+// rotate external_user.token, the JWT's `token` claim, so a JWT whose claim no credential carries
+// any more belongs to a credential that was cut off: refused within credentialCacheTTL instead of
+// living until it expires (≤ 24 h).
+//
+//   - kind app_user (the apps' credential, or a refresh of an app login): never looked up. The
+//     apps' credential can't be rotated from the screen (#395 answers 409), and a database error
+//     must never refuse an app login (the TL's rule).
+//   - kind external_user (an integrator): looked up; a failed read refuses (fail closed). An empty
+//     claim refuses.
+//   - no kind (minted before kinds; none should still be alive): looked up, but a failed read
+//     accepts it, as before this check: it could be an app's.
+//
+// Logs say which credential (eu) and why, never the claim or the JWT.
+func credentialStillLive(kind string, eu int64, claims v3Claims) bool {
+	if kind == KindAppUser {
+		return true
+	}
+	dbToken, _ := claims["token"].(string)
+	if dbToken == "" {
+		if kind == KindExternalUser {
+			logs.Warn("jwt refused (no credential claim): eu=%d kind=%s", eu, kind)
+			return false
+		}
+		return true
+	}
+	live, err := cachedCredentialLive(dbToken)
+	if err != nil {
+		if kind == KindExternalUser {
+			logs.Warn("jwt refused (credential not read: %s): eu=%d kind=%s", errorClass(err), eu, kind)
+			return false
+		}
+		logs.Warn("jwt accepted without the credential check (credential not read: %s): eu=%d kind=none", errorClass(err), eu)
+		return true
+	}
+	if !live {
+		k := kind
+		if k == "" {
+			k = "none"
+		}
+		logs.Warn("jwt refused (credential revoked): eu=%d kind=%s", eu, k)
+		return false
+	}
+	return true
+}
+
+// credentialCacheTTL: how long a credential's answer is reused. A cut-off reaches every pod within
+// this, at one indexed read per credential per pod per TTL (the claim is the credential's DB token,
+// so the cache holds at most one entry per credential).
+const credentialCacheTTL = 30 * time.Second
+
+// credentialTokenLive reports whether a credential still carries this DB token. A variable so tests
+// need no database.
+//
+// A panic (the ORM has no database registered) is a failed read, never a crashed request.
+var credentialTokenLive = func(dbToken string) (live bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			live, err = false, errCredentialReadPanicked
+		}
+	}()
+	var n int
+	err = orm.NewOrm().Raw("SELECT COUNT(*) FROM external_user WHERE token = ?", dbToken).QueryRow(&n)
+	return n > 0, err
+}
+
+var errCredentialReadPanicked = errors.New("credential read panicked")
+
+type credentialAnswer struct {
+	live bool
+	at   time.Time
+}
+
+// credentialCache: by a fingerprint of the claim, never the claim itself. A failed read is not kept.
+var credentialCache sync.Map // [32]byte -> credentialAnswer
+
+func cachedCredentialLive(dbToken string) (bool, error) {
+	key := sha256.Sum256([]byte(dbToken))
+	now := timeNow()
+	if v, ok := credentialCache.Load(key); ok {
+		if a := v.(credentialAnswer); now.Sub(a.at) < credentialCacheTTL {
+			return a.live, nil
+		}
+	}
+	live, err := credentialTokenLive(dbToken)
+	if err != nil {
+		return false, err
+	}
+	credentialCache.Store(key, credentialAnswer{live: live, at: now})
+	return live, nil
+}
+
+func resetCredentialCacheForTest() { credentialCache = sync.Map{} }
+
+// ResetCredentialCacheForTest forgets every cached credential answer (integration tests).
+func ResetCredentialCacheForTest() { resetCredentialCacheForTest() }
+
+// errorClass names a failed read without its message: a MySQL error by number, else the type.
+func errorClass(err error) string {
+	var me *mysql.MySQLError
+	if errors.As(err, &me) {
+		return fmt.Sprintf("mysql error %d", me.Number)
+	}
+	return fmt.Sprintf("%T", err)
 }
