@@ -293,8 +293,11 @@ var (
 
 	// GOMAXPROCS, not NumCPU: a pod's share, not the node's. 1 on a 2-vCPU node.
 	bcryptSlots      = make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2))
-	maxBcryptWaiters = 4 * cap(bcryptSlots)
-	bcryptWait       = 250 * time.Millisecond
+	// A legitimate burst (the nightly jobs from one NAT after a restart, a wave of app logins)
+	// fits: at ~60ms a bcrypt, one slot serves 16 waiters within the wait. Past either bound the
+	// login answers busy at once, so a flood holds at most this many goroutines per pod.
+	maxBcryptWaiters = 16 * cap(bcryptSlots)
+	bcryptWait       = 2 * time.Second
 	bcryptWaiters    int64
 
 	logModeOnce sync.Once

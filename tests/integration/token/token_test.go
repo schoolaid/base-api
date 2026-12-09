@@ -779,8 +779,8 @@ func TestAFullBcryptQueueAnswersBusyInsteadOfWaiting(t *testing.T) {
 		go func() { defer close(done); f() }()
 		select {
 		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Fatalf("%s still waiting after 3s with every slot taken: the wait is not bounded", what)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s still waiting after 5s with every slot taken: the wait is not bounded", what)
 		}
 	}
 	var code int
