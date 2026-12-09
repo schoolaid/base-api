@@ -1,6 +1,7 @@
 package controllers
 
 import (
+    "errors"
     "github.com/BenMz/base_api/app"
     "github.com/BenMz/base_api/models"
     beego "github.com/beego/beego/v2/server/web"
@@ -28,7 +29,11 @@ func (c *AuthController) Post() {
         Message: "unknown_error",
     }
 
-    if err != nil || !ok {
+    if errors.Is(err, models.ErrLoginBusy) {
+        // every bcrypt slot busy (a flood): try again shortly, not "wrong password"
+        c.Ctx.Output.SetStatus(503)
+        response.Message = "busy";
+    } else if err != nil || !ok {
         response.Message = "Invalid username or password";
     } else {
         response.Success = 1;

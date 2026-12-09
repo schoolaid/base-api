@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -21,8 +22,15 @@ import (
 // MatchTokenLogin decides a POST /token login (Notion 999 / 424c, PR 5 step 1a).
 //
 // ⚠️ password_hash DECIDES, with bcrypt's exact compare: no MySQL collation (case, trailing spaces
-// and accents count now). No hash means disabled (#395's disable nulls it), whatever the plain
-// text holds; the plain text never lets anyone in.
+// and accents count now). No hash means disabled (#395's disable nulls it). Two modes:
+//
+//   - default, until step 1e: the hash AND the plain text must agree. The hash must accept the
+//     password, and the stored plain text must hold exactly it (BINARY). A blank plain text
+//     still disables a credential, as it does in external-api, and a plain text edited by hand
+//     (a rotation) refuses the old password. Support's hand edits keep working until 1e.
+//   - TOKEN_LOGIN_HASH_ONLY set (step 1e sets it on every service BEFORE the plain text is
+//     emptied): the hash alone decides. After that the rollback floor is this commit: an older
+//     base-api treats the emptied column as "disabled" and refuses everyone, the apps included.
 //
 // Every successful login writes ONE line (never a value):
 //
@@ -33,12 +41,24 @@ import (
 // TokenSourceTag's keyed tag of the address (or unkeyed / unknown), never the address. client= is
 // AppClientTag's platform/flavor/version+build from the X-App-* headers, or pre-header without them.
 //
-// A refusal for a known username is a Warn line. While the plain-text column still exists, a
-// refusal it WOULD have accepted (MySQL's compare, as before 1a) is also a Sentry alert: that is a
-// credential the hash locks out, seen before step 1e empties the column (the 7-day gate).
+// A refusal for a known username is a Warn line (at most refusalLinesPerWindow per credential per
+// window, then counted). Sentry gets the refusals that are the 7-day gate's signal: one the plain
+// text would have accepted (reason=mismatch|no_hash), a plain text that disagrees with an
+// accepting hash (plain_text_differs), and a hash bcrypt can't use (unusable_hash). Once per
+// credential and reason per hour, and at most 10 per 10 minutes per pod.
 //
-// ok is false for a wrong or unknown username or password; err is a failed read (refused).
+// Cost: every refusal of a username (known or not, with a hash or not) runs one bcrypt, so the
+// time doesn't say which usernames exist or are disabled (as external-api's route). bcrypt runs
+// on at most bcryptSlots goroutines with at most maxBcryptWaiters waiting, each for at most
+// bcryptWait; past that the login is refused with ErrLoginBusy (503), never queued without end.
+//
+// ok is false for a wrong or unknown username or password; err is a failed read or ErrLoginBusy.
 func MatchTokenLogin(username, password, from, src, client string, claimedUser int64) (id int64, token string, ok bool, err error) {
+	logModeOnce.Do(func() { logs.Info("token login mode: %s", loginMode()) })
+	// bcrypt reads only 72 bytes: a longer password would match any string sharing its first 72.
+	if len(password) > maxPasswordBytes || len(username) > maxUsernameBytes {
+		return 0, "", false, nil
+	}
 	var rows []struct {
 		Id           int64
 		Username     string
@@ -47,7 +67,7 @@ func MatchTokenLogin(username, password, from, src, client string, claimedUser i
 	}
 	o := orm.NewOrm()
 	if _, err := o.Raw("SELECT id, username, token, password_hash FROM external_user WHERE username = ?", username).QueryRows(&rows); err != nil {
-		logs.Warn("token login: credential not read: %v", err)
+		logs.Warn("token login: credential not read: %s", errorClass(err))
 		return 0, "", false, err
 	}
 	if len(rows) > 1 {
@@ -56,32 +76,111 @@ func MatchTokenLogin(username, password, from, src, client string, claimedUser i
 		return 0, "", false, nil
 	}
 	if len(rows) == 0 {
-		return 0, "", false, nil
+		return 0, "", false, dummyBcrypt(password)
 	}
 	row := rows[0]
 	app := appName()
+	where := fmt.Sprintf("from=%s src=%s client=%s", from, src, client)
 	if row.PasswordHash == nil || *row.PasswordHash == "" {
-		logs.Warn("token login refused: external_user=%d app=%s: no password hash", row.Id, app)
-		alertIfPlainTextWouldAccept(o, row.Id, password, app, "no_hash")
+		if err := dummyBcrypt(password); err != nil {
+			return 0, "", false, err
+		}
+		refusalLine(row.Id, "token login refused: external_user=%d app=%s: no password hash (%s)", row.Id, app, where)
+		alertIfPlainTextWouldAccept(o, row.Id, password, app, "no_hash", where)
 		return 0, "", false, nil
 	}
-	if password == "" || hashVerdict(row.Id, password, *row.PasswordHash) != "yes" {
-		logs.Warn("token login refused: external_user=%d app=%s: wrong password", row.Id, app)
-		alertIfPlainTextWouldAccept(o, row.Id, password, app, "mismatch")
+	hash := *row.PasswordHash
+	if cost, err := bcrypt.Cost([]byte(hash)); err != nil || cost < minBcryptCost || cost > maxBcryptCost {
+		refusalLine(row.Id, "token login refused: external_user=%d app=%s: unusable password hash (%s)", row.Id, app, where)
+		alert(row.Id, "unusable_hash", fmt.Sprintf("token login refused: unusable password hash (external_user=%d app=%s reason=unusable_hash %s)", row.Id, app, where))
 		return 0, "", false, nil
+	}
+	if password == "" {
+		refusalLine(row.Id, "token login refused: external_user=%d app=%s: wrong password (%s)", row.Id, app, where)
+		return 0, "", false, nil
+	}
+	accepted, err := hashAccepts(row.Id, password, hash)
+	if err != nil {
+		logs.Warn("token login refused: external_user=%d app=%s: %v (%s)", row.Id, app, err, where)
+		return 0, "", false, err
+	}
+	if !accepted {
+		refusalLine(row.Id, "token login refused: external_user=%d app=%s: wrong password (%s)", row.Id, app, where)
+		alertIfPlainTextWouldAccept(o, row.Id, password, app, "mismatch", where)
+		return 0, "", false, nil
+	}
+	if !hashOnly() {
+		agrees, why, err := plainTextAgrees(o, row.Id, password)
+		if err != nil {
+			logs.Warn("token login refused: external_user=%d app=%s: plain text not read: %s (%s)", row.Id, app, errorClass(err), where)
+			return 0, "", false, err
+		}
+		if !agrees {
+			refusalLine(row.Id, "token login refused: external_user=%d app=%s: %s (%s)", row.Id, app, why, where)
+			if why == "plain text differs" {
+				alert(row.Id, "plain_text_differs", fmt.Sprintf("token login refused: the hash accepted a password the plain text no longer holds (external_user=%d app=%s reason=plain_text_differs %s)", row.Id, app, where))
+			}
+			return 0, "", false, nil
+		}
 	}
 	logs.Info("token login: external_user=%d app=%s match=hash from=%s user=%d src=%s client=%s",
 		row.Id, app, from, claimedUser, src, client)
 	return row.Id, row.Token, true, nil
 }
 
-// alertIfPlainTextWouldAccept warns, and alerts Sentry, when the plain text would have let this
-// refused login in (MySQL's compare, exactly as MatchTokenLogin decided before 1a; a blank plain
-// text never did). The message names the credential and the service, never a value.
-//
-// A missing plain-text column (1054: after PR 5 drops it) is silence; another failed read is a
-// Warn line, never an alert.
-func alertIfPlainTextWouldAccept(o orm.Ormer, id int64, password, app, reason string) {
+// ErrLoginBusy: no bcrypt slot came free in time. The controller answers 503.
+var ErrLoginBusy = errors.New("login busy: no bcrypt slot")
+
+const (
+	maxPasswordBytes = 72
+	maxUsernameBytes = 50 // external_user.username VARCHAR(50)
+	minBcryptCost    = 4
+	maxBcryptCost    = 12 // admin and external-api write 10; more would hold a slot for seconds
+	hashOnlyEnv      = "TOKEN_LOGIN_HASH_ONLY"
+)
+
+// hashOnly: step 1e's switch (any non-blank value). A variable so tests can flip it.
+var hashOnly = func() bool { return strings.TrimSpace(os.Getenv(hashOnlyEnv)) != "" }
+
+func loginMode() string {
+	if hashOnly() {
+		return "hash_only (" + hashOnlyEnv + " set)"
+	}
+	return "hash_and_plain_text (until step 1e sets " + hashOnlyEnv + ")"
+}
+
+// plainTextAgrees: until step 1e, the stored plain text must hold exactly the accepted password.
+// A blank one is a disable (as before 1a, and as external-api). A missing column (1054, dropped
+// after 1e) agrees: there is nothing left to disagree.
+func plainTextAgrees(o orm.Ormer, id int64, password string) (bool, string, error) {
+	var r []struct {
+		Blank bool
+		Same  bool
+	}
+	_, err := o.Raw("SELECT password = '' AS blank, BINARY password = BINARY ? AS same FROM external_user WHERE id = ?", password, id).QueryRows(&r)
+	if err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1054 {
+			return true, "", nil
+		}
+		return false, "", err
+	}
+	switch {
+	case len(r) != 1:
+		return false, "credential gone", nil
+	case r[0].Blank:
+		return false, "blank plain text (disabled)", nil
+	case !r[0].Same:
+		return false, "plain text differs", nil
+	}
+	return true, "", nil
+}
+
+// alertIfPlainTextWouldAccept alerts when the plain text would have let this refused login in
+// (MySQL's compare, exactly as MatchTokenLogin decided before 1a; a blank plain text never did).
+// A missing plain-text column (1054) is silence; another failed read is a Warn line naming only
+// the error's class (a driver message can quote the bound password).
+func alertIfPlainTextWouldAccept(o orm.Ormer, id int64, password, app, reason, where string) {
 	if password == "" {
 		return
 	}
@@ -90,57 +189,157 @@ func alertIfPlainTextWouldAccept(o orm.Ormer, id int64, password, app, reason st
 	if err != nil {
 		var me *mysql.MySQLError
 		if !errors.As(err, &me) || me.Number != 1054 {
-			logs.Warn("token login: plain text not read: external_user=%d app=%s: %v", id, app, err)
+			logs.Warn("token login: plain text not read: external_user=%d app=%s: %s", id, app, errorClass(err))
 		}
 		return
 	}
 	if n == 0 {
 		return
 	}
-	msg := fmt.Sprintf("token login refused by the hash, the plain text would have accepted it (external_user=%d app=%s reason=%s)", id, app, reason)
-	if send, suppressed := hashRefusalBudget.take(time.Now()); send {
-		logs.Warn("%s", msg)
-		hashRefusalAlert(msg)
-	} else {
-		logs.Warn("%s [not sent to Sentry: %d over budget in this window]", msg, suppressed)
-	}
+	alert(id, reason, fmt.Sprintf("token login refused by the hash, the plain text would have accepted it (external_user=%d app=%s reason=%s %s)", id, app, reason, where))
 }
 
-// hashVerdict is bcrypt's verdict on the sent password against the stored hash: "yes" or "no".
-//
-// bcrypt (~50ms of CPU) runs at most once per credential, sent password and stored hash (the last
-// verdict is remembered, by a fingerprint, never the value), and at most bcryptSlots at a time: the
-// services importing this route have no login limiter, and a wrong password now costs a bcrypt.
-func hashVerdict(id int64, password, hash string) string {
-	fp := sha256.Sum256(append(append([]byte(password), 0), hash...))
-	if v, ok := verdicts.Load(id); ok && v.(rememberedVerdict).fingerprint == fp {
-		return v.(rememberedVerdict).verdict
+// errorClass names a failed read without its message: a MySQL error by number, else the type.
+func errorClass(err error) string {
+	var me *mysql.MySQLError
+	if errors.As(err, &me) {
+		return fmt.Sprintf("mysql error %d", me.Number)
 	}
-	bcryptSlots <- struct{}{}
-	defer func() { <-bcryptSlots }()
+	return fmt.Sprintf("%T", err)
+}
+
+// hashAccepts is bcrypt's verdict on the sent password against the stored hash.
+//
+// A "yes" is remembered per credential (by a fingerprint of password and hash, never the value)
+// and a "no" can never displace it: the apps' shared credential keeps its cached yes however many
+// wrong guesses arrive. The last "no" is remembered apart, so a repeated wrong password costs no
+// bcrypt. Concurrent misses for the same pair re-check after the slot, so they share one bcrypt.
+func hashAccepts(id int64, password, hash string) (bool, error) {
+	fp := sha256.Sum256(append(append([]byte(password), 0), hash...))
+	if known, verdict := rememberedVerdict(id, fp); known {
+		return verdict, nil
+	}
+	release, err := acquireBcryptSlot()
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	if known, verdict := rememberedVerdict(id, fp); known {
+		return verdict, nil
+	}
 	runs, _ := bcryptRuns.LoadOrStore(id, new(int64))
 	atomic.AddInt64(runs.(*int64), 1)
-	verdict := "yes"
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
-		verdict = "no"
+		refused.Store(id, fp)
+		return false, nil
 	}
-	verdicts.Store(id, rememberedVerdict{fingerprint: fp, verdict: verdict})
-	return verdict
+	accepted.Store(id, fp)
+	return true, nil
 }
 
-type rememberedVerdict struct {
-	fingerprint [32]byte
-	verdict     string
+func rememberedVerdict(id int64, fp [32]byte) (known, verdict bool) {
+	if v, ok := accepted.Load(id); ok && v.([32]byte) == fp {
+		return true, true
+	}
+	if v, ok := refused.Load(id); ok && v.([32]byte) == fp {
+		return true, false
+	}
+	return false, false
+}
+
+// dummyBcrypt spends one bcrypt on a fixed hash, so a refusal for an unknown or hashless username
+// takes as long as a wrong password. Through the same bounded slots; never remembered.
+func dummyBcrypt(password string) error {
+	dummyOnce.Do(func() {
+		h, _ := bcrypt.GenerateFromPassword([]byte("schoolaid-token-login-dummy"), 10)
+		dummyHash = h
+	})
+	release, err := acquireBcryptSlot()
+	if err != nil {
+		return err
+	}
+	defer release()
+	atomic.AddInt64(&dummyRuns, 1)
+	_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
+	return nil
+}
+
+// acquireBcryptSlot waits at most bcryptWait for one of bcryptSlots, with at most maxBcryptWaiters
+// waiting; past either it answers ErrLoginBusy at once, so a flood can't queue without end.
+func acquireBcryptSlot() (func(), error) {
+	if atomic.AddInt64(&bcryptWaiters, 1) > int64(maxBcryptWaiters) {
+		atomic.AddInt64(&bcryptWaiters, -1)
+		return nil, ErrLoginBusy
+	}
+	timer := time.NewTimer(bcryptWait)
+	defer timer.Stop()
+	select {
+	case bcryptSlots <- struct{}{}:
+		atomic.AddInt64(&bcryptWaiters, -1)
+		return func() { <-bcryptSlots }, nil
+	case <-timer.C:
+		atomic.AddInt64(&bcryptWaiters, -1)
+		return nil, ErrLoginBusy
+	}
 }
 
 var (
-	verdicts    sync.Map // int64 -> rememberedVerdict
-	bcryptRuns  sync.Map // int64 -> *int64 (tests)
-	bcryptSlots = make(chan struct{}, max(1, runtime.NumCPU()/2))
+	accepted   sync.Map // int64 -> [32]byte: the fingerprint the hash accepted
+	refused    sync.Map // int64 -> [32]byte: the last fingerprint the hash refused
+	bcryptRuns sync.Map // int64 -> *int64 (tests)
+	dummyRuns  int64    // (tests)
+	dummyOnce  sync.Once
+	dummyHash  []byte
 
-	hashRefusalAlert  = func(message string) { sentry.CaptureMessage(message) }
+	// GOMAXPROCS, not NumCPU: a pod's share, not the node's. 1 on a 2-vCPU node.
+	bcryptSlots      = make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2))
+	maxBcryptWaiters = 4 * cap(bcryptSlots)
+	bcryptWait       = 250 * time.Millisecond
+	bcryptWaiters    int64
+
+	logModeOnce sync.Once
+
+	hashRefusalAlert  = func(message, reason string) { sendAlert(message, reason) }
 	hashRefusalBudget = &alertBudget{window: 10 * time.Minute, max: 10}
+	alertedRecently   = &recentKeys{every: time.Hour}
+	refusalLines      = &lineBudget{window: 10 * time.Minute, max: refusalLinesPerWindow}
 )
+
+const refusalLinesPerWindow = 20
+
+func sendAlert(message, reason string) {
+	hub := sentry.CurrentHub().Clone()
+	hub.Scope().SetFingerprint([]string{"token-login-refusal", reason})
+	hub.CaptureMessage(message)
+}
+
+// alert sends one alert per credential and reason per hour, within the pod's budget; the rest are
+// Warn lines that say why they weren't sent.
+func alert(id int64, reason, message string) {
+	now := time.Now()
+	if !alertedRecently.first(fmt.Sprintf("%d/%s", id, reason), now) {
+		logs.Warn("%s [already alerted within the hour]", message)
+		return
+	}
+	if send, suppressed := hashRefusalBudget.take(now); !send {
+		logs.Warn("%s [not sent to Sentry: %d over budget in this window]", message, suppressed)
+		return
+	}
+	logs.Warn("%s", message)
+	hashRefusalAlert(message, reason)
+}
+
+// refusalLine writes a refusal Warn line, at most max per credential per window; the first one
+// over says the rest are counted, and the next window's first line carries the count.
+func refusalLine(id int64, format string, v ...interface{}) {
+	write, note := refusalLines.take(id, time.Now())
+	if note != "" {
+		logs.Warn("token login: external_user=%d: %s", id, note)
+	}
+	if write {
+		logs.Warn(format, v...)
+	}
+}
 
 // alertBudget lets at most max alerts per window go to Sentry from this pod (the quota is shared
 // with the services' panic reports); the rest are counted on the Warn line.
@@ -167,12 +366,94 @@ func (b *alertBudget) take(now time.Time) (send bool, suppressed int) {
 	return true, 0
 }
 
-// TransitionBcryptRunsForTest is how many times the verdict ran bcrypt for a credential.
+// recentKeys: first reports whether key was not seen within every (and records it). Keys are a
+// credential id and a reason, so the map is bounded by the table (~89 rows x 4 reasons).
+type recentKeys struct {
+	mu    sync.Mutex
+	every time.Duration
+	seen  map[string]time.Time
+}
+
+func (r *recentKeys) first(key string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.seen == nil {
+		r.seen = map[string]time.Time{}
+	}
+	if at, ok := r.seen[key]; ok && now.Sub(at) < r.every {
+		return false
+	}
+	r.seen[key] = now
+	return true
+}
+
+// lineBudget: per credential, at most max lines per window.
+type lineBudget struct {
+	mu     sync.Mutex
+	window time.Duration
+	max    int
+	by     map[int64]*lineCount
+}
+
+type lineCount struct {
+	since      time.Time
+	written    int
+	suppressed int
+}
+
+func (b *lineBudget) take(id int64, now time.Time) (write bool, note string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.by == nil {
+		b.by = map[int64]*lineCount{}
+	}
+	c := b.by[id]
+	if c == nil || now.Sub(c.since) >= b.window {
+		if c != nil && c.suppressed > 0 {
+			note = fmt.Sprintf("%d refusal lines not written in the last window", c.suppressed)
+		}
+		c = &lineCount{since: now}
+		b.by[id] = c
+	}
+	if c.written >= b.max {
+		if c.suppressed == 0 {
+			note = fmt.Sprintf("over %d refusals in %s: the rest of this window is counted, not written", b.max, b.window)
+		}
+		c.suppressed++
+		return false, note
+	}
+	c.written++
+	return true, note
+}
+
+// TransitionBcryptRunsForTest is how many times bcrypt ran against a credential's hash.
 func TransitionBcryptRunsForTest(id int64) int64 {
 	if runs, ok := bcryptRuns.Load(id); ok {
 		return atomic.LoadInt64(runs.(*int64))
 	}
 	return 0
+}
+
+// DummyBcryptRunsForTest is how many refusals spent the dummy bcrypt.
+func DummyBcryptRunsForTest() int64 { return atomic.LoadInt64(&dummyRuns) }
+
+// HoldBcryptSlotsForTest takes every bcrypt slot until the returned release is called.
+func HoldBcryptSlotsForTest() (release func()) {
+	for i := 0; i < cap(bcryptSlots); i++ {
+		bcryptSlots <- struct{}{}
+	}
+	return func() {
+		for i := 0; i < cap(bcryptSlots); i++ {
+			<-bcryptSlots
+		}
+	}
+}
+
+// SetHashOnlyForTest flips step 1e's switch until the returned restore is called.
+func SetHashOnlyForTest(on bool) (restore func()) {
+	prev := hashOnly
+	hashOnly = func() bool { return on }
+	return func() { hashOnly = prev }
 }
 
 // HashRefusalAlerts captures the alerts MatchTokenLogin sends to Sentry (tests).
@@ -182,17 +463,22 @@ type HashRefusalAlerts struct {
 	restore  func()
 }
 
-// CaptureHashRefusalAlertsForTest routes the alerts here, with no budget, until Restore.
+// CaptureHashRefusalAlertsForTest routes the alerts here, with a fresh per-credential memory and
+// no pod budget, until Restore.
 func CaptureHashRefusalAlertsForTest() *HashRefusalAlerts {
 	c := &HashRefusalAlerts{}
-	prevAlert, prevBudget := hashRefusalAlert, hashRefusalBudget
-	hashRefusalAlert = func(m string) {
+	prevAlert, prevBudget, prevRecent, prevLines := hashRefusalAlert, hashRefusalBudget, alertedRecently, refusalLines
+	hashRefusalAlert = func(m, _ string) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.messages = append(c.messages, m)
 	}
 	hashRefusalBudget = &alertBudget{window: time.Hour, max: 1 << 30}
-	c.restore = func() { hashRefusalAlert, hashRefusalBudget = prevAlert, prevBudget }
+	alertedRecently = &recentKeys{every: time.Hour}
+	refusalLines = &lineBudget{window: 10 * time.Minute, max: refusalLinesPerWindow}
+	c.restore = func() {
+		hashRefusalAlert, hashRefusalBudget, alertedRecently, refusalLines = prevAlert, prevBudget, prevRecent, prevLines
+	}
 	return c
 }
 
@@ -212,6 +498,17 @@ func (c *HashRefusalAlerts) Contains(text string) bool {
 		}
 	}
 	return false
+}
+
+// Count is how many alerts hold this text.
+func (c *HashRefusalAlerts) Count(text string) int {
+	n := 0
+	for _, m := range c.All() {
+		if strings.Contains(m, text) {
+			n++
+		}
+	}
+	return n
 }
 
 // appName names the service in the transition line (each of positions-api, schoolaid-api and
