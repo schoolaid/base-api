@@ -589,3 +589,35 @@ func TestACutOffCredentialsJWTIsRefusedButTheAppsIsNot(t *testing.T) {
 		t.Errorf("the apps' JWT was refused (%d): app tokens are never looked up", code)
 	}
 }
+
+// Reviewers on #12: when the credential can't be read (here, the column is gone), an integrator's
+// JWT is answered 503 with Retry-After (retry, don't drop the credential), never 401; the apps' JWT
+// is never looked up and keeps working.
+func TestAnUnreadableCredentialIs503ForIntegratorsAndNothingForTheApps(t *testing.T) {
+	beego.Router("/probe-unread/:id", &probeController{})
+	app.ResetCredentialCacheForTest()
+	_, integrator := credential(t, "Unread-int", bcryptOf(t, "Unread-int"))
+	appID := appCredential(t)
+	var appUser string
+	if err := orm.NewOrm().Raw("SELECT username FROM external_user WHERE id = ?", appID).QueryRow(&appUser); err != nil {
+		t.Fatal(err)
+	}
+	intTok := login(t, integrator, "Unread-int").Data.Token
+	appTok := login(t, appUser, "App-pw").Data.Token
+	run(t, "ALTER TABLE external_user RENAME COLUMN token TO token_away")
+	defer run(t, "ALTER TABLE external_user RENAME COLUMN token_away TO token")
+	app.ResetCredentialCacheForTest()
+	call := func(tok string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/probe-unread/5", nil)
+		r.Header.Set("Authorization", tok)
+		w := httptest.NewRecorder()
+		beego.BeeApp.Handlers.ServeHTTP(w, r)
+		return w
+	}
+	if w := call(intTok); w.Code != 503 || w.Header().Get("Retry-After") == "" {
+		t.Errorf("an integrator's JWT with its credential unreadable: %d, Retry-After %q; want 503 with Retry-After", w.Code, w.Header().Get("Retry-After"))
+	}
+	if w := call(appTok); w.Code != 200 {
+		t.Errorf("the apps' JWT with credentials unreadable: %d, want 200", w.Code)
+	}
+}

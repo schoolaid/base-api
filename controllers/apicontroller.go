@@ -26,7 +26,13 @@ func (c *ApiController) Prepare() {
 	        Message: message,
 	    }
 	    c.Data["json"] = response;
-        c.Ctx.Output.SetStatus(401)
+        if message == app.MsgCredentialUnavailable {
+            // The credential couldn't be checked (a database blip): retry, don't drop the credential.
+            c.Ctx.Output.Header("Retry-After", "1")
+            c.Ctx.Output.SetStatus(503)
+        } else {
+            c.Ctx.Output.SetStatus(401)
+        }
 	    c.ServeJSON();
 	    return ;
 	}

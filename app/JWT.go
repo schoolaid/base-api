@@ -320,7 +320,10 @@ func ParseJWT(ctx *context.Context) (bool, int64, string) {
 	// kind / eu: optional (tokens minted before them have neither); read, never required.
 	kind, _ := claims["kind"].(string)
 	eu, _ := claims["eu"].(float64)
-	if !credentialStillLive(kind, int64(eu), claims) {
+	if ok, unavailable := credentialStillLive(kind, int64(eu), claims); !ok {
+		if unavailable {
+			return false, 0, MsgCredentialUnavailable
+		}
 		return false, 0, "Invalid Token"
 	}
 	if kind != "" {
@@ -333,107 +336,235 @@ func ParseJWT(ctx *context.Context) (bool, int64, string) {
 }
 
 // credentialStillLive: PR 5 step (2), Notion 424c. schoolaid-admin's reset, disable and enable
-// rotate external_user.token, the JWT's `token` claim, so a JWT whose claim no credential carries
-// any more belongs to a credential that was cut off: refused within credentialCacheTTL instead of
-// living until it expires (≤ 24 h).
+// rotate external_user.token, the JWT's `token` claim, so a JWT whose credential no longer carries
+// its claim was cut off: refused within credentialCacheTTL instead of living until it expires
+// (≤ 24 h). It answers live, revoked (401) or unavailable (the read failed: 503, so a client
+// retries instead of dropping its credential, reviewers on #12).
 //
 //   - kind app_user (the apps' credential, or a refresh of an app login): never looked up. The
 //     apps' credential can't be rotated from the screen (#395 answers 409), and a database error
 //     must never refuse an app login (the TL's rule).
-//   - kind external_user (an integrator): looked up; a failed read refuses (fail closed). An empty
-//     claim refuses.
-//   - no kind (minted before kinds; none should still be alive): looked up, but a failed read
-//     accepts it, as before this check: it could be an app's.
+//   - no kind (minted before kinds, or by a service still pinned before them): looked up by the
+//     claim alone (it has no eu); an unanswerable read accepts it, as before this check (it could
+//     be an app's). With no claim at all it is accepted unchecked, as before (counted in the log).
+//   - any other kind (external_user, an integrator): looked up by its credential AND claim
+//     (id = eu, BINARY token: a value another row shares keeps nothing alive). An unanswerable read
+//     refuses as unavailable (fail closed). An empty claim, or no eu, refuses.
 //
-// Logs say which credential (eu) and why, never the claim or the JWT.
-func credentialStillLive(kind string, eu int64, claims v3Claims) bool {
+// "Unanswerable": the read failed and no answer for that credential is under credentialStaleTTL
+// old. A recent answer is served through a blip (stale-on-error), so a revoked credential stays
+// refused and a live one keeps working while the database fails over.
+//
+// Lines name the credential (eu), the kind and the reason, never the claim or the JWT, at most one
+// per credential and reason per credentialLogWindow (with the count since the last).
+func credentialStillLive(kind string, eu int64, claims v3Claims) (ok bool, unavailable bool) {
 	if kind == KindAppUser {
-		return true
+		return true, false
 	}
 	dbToken, _ := claims["token"].(string)
-	if dbToken == "" {
-		if kind == KindExternalUser {
-			logs.Warn("jwt refused (no credential claim): eu=%d kind=%s", eu, kind)
-			return false
-		}
-		return true
+	legacy := kind == ""
+	if legacy && dbToken == "" {
+		credentialLog(eu, "none", "accepted unchecked (no kind, no credential claim)")
+		return true, false
 	}
-	live, err := cachedCredentialLive(dbToken)
-	if err != nil {
-		if kind == KindExternalUser {
-			logs.Warn("jwt refused (credential not read: %s): eu=%d kind=%s", errorClass(err), eu, kind)
-			return false
-		}
-		logs.Warn("jwt accepted without the credential check (credential not read: %s): eu=%d kind=none", errorClass(err), eu)
-		return true
+	if !legacy && (dbToken == "" || eu <= 0) {
+		credentialLog(eu, kind, "refused (no credential claim)")
+		return false, false
 	}
-	if !live {
+	if legacy {
+		eu = 0
+	}
+	live, err := cachedCredentialLive(eu, dbToken)
+	switch {
+	case err != nil && legacy:
+		credentialLog(eu, "none", "accepted without the credential check (credential not read: "+errorClass(err)+")")
+		return true, false
+	case err != nil:
+		credentialLog(eu, kind, "refused as unavailable (credential not read: "+errorClass(err)+")")
+		return false, true
+	case !live:
 		k := kind
-		if k == "" {
+		if legacy {
 			k = "none"
 		}
-		logs.Warn("jwt refused (credential revoked): eu=%d kind=%s", eu, k)
-		return false
+		credentialLog(eu, k, "refused (credential revoked)")
+		return false, false
 	}
-	return true
+	return true, false
 }
 
-// credentialCacheTTL: how long a credential's answer is reused. A cut-off reaches every pod within
-// this, at one indexed read per credential per pod per TTL (the claim is the credential's DB token,
-// so the cache holds at most one entry per credential).
-const credentialCacheTTL = 30 * time.Second
+// MsgCredentialUnavailable is ParseJWT's message when the credential couldn't be checked: callers
+// answer 503 (ApiController does), never 401.
+const MsgCredentialUnavailable = "Credential check unavailable"
 
-// credentialTokenLive reports whether a credential still carries this DB token. A variable so tests
-// need no database.
-//
-// A panic (the ORM has no database registered) is a failed read, never a crashed request.
-var credentialTokenLive = func(dbToken string) (live bool, err error) {
+const (
+	// credentialCacheTTL: how long a credential's answer is reused. A cut-off reaches every pod
+	// within this, at one indexed read per credential per pod per TTL.
+	credentialCacheTTL = 30 * time.Second
+	// credentialStaleTTL: how old an answer may be and still be served when the read fails.
+	credentialStaleTTL = 5 * time.Minute
+	// credentialErrorBackoff: a failed read is not retried for this long (per credential and pod),
+	// so an outage costs one read per credential per backoff, not one per call.
+	credentialErrorBackoff = 2 * time.Second
+	credentialLogWindow    = time.Minute
+)
+
+// credentialTokenLive reports whether credential eu still carries dbToken (eu 0: whether any
+// credential does, for a token minted before kinds). A variable so tests need no database.
+var credentialTokenLive = realCredentialTokenLive
+
+// realCredentialTokenLive: a primary-key read for an integrator (id = eu, BINARY token), the claim
+// alone for a kind-less token. A panic (no database registered) is a failed read, never a crashed
+// request; its type is logged once, never its value.
+func realCredentialTokenLive(eu int64, dbToken string) (live bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			credentialPanicOnce.Do(func() { logs.Error("jwt credential read panicked (%T); every such read now counts as failed", r) })
 			live, err = false, errCredentialReadPanicked
 		}
 	}()
 	var n int
-	err = orm.NewOrm().Raw("SELECT COUNT(*) FROM external_user WHERE token = ?", dbToken).QueryRow(&n)
+	if eu > 0 {
+		err = orm.NewOrm().Raw("SELECT COUNT(*) FROM external_user WHERE id = ? AND BINARY token = BINARY ?", eu, dbToken).QueryRow(&n)
+	} else {
+		err = orm.NewOrm().Raw("SELECT COUNT(*) FROM external_user WHERE BINARY token = BINARY ?", dbToken).QueryRow(&n)
+	}
 	return n > 0, err
 }
 
-var errCredentialReadPanicked = errors.New("credential read panicked")
+var (
+	errCredentialReadPanicked = errors.New("credential read panicked")
+	credentialPanicOnce       sync.Once
+)
+
+type credentialKey struct {
+	eu int64
+	fp [32]byte
+}
 
 type credentialAnswer struct {
+	live     bool
+	at       time.Time // the last answer's time
+	failedAt time.Time // the last failed read's time (zero: none since the answer)
+	err      error
+}
+
+type credentialFlight struct {
+	done chan struct{}
 	live bool
-	at   time.Time
+	err  error
 }
 
-// credentialCache: by a fingerprint of the claim, never the claim itself. A failed read is not kept.
-var credentialCache sync.Map // [32]byte -> credentialAnswer
+var (
+	credentialMu      sync.Mutex
+	credentialCache   = map[credentialKey]credentialAnswer{} // by eu and a fingerprint of the claim
+	credentialFlights = map[credentialKey]*credentialFlight{}
+)
 
-func cachedCredentialLive(dbToken string) (bool, error) {
-	key := sha256.Sum256([]byte(dbToken))
+// cachedCredentialLive answers from the cache within credentialCacheTTL; otherwise one read per
+// key at a time (concurrent callers wait for it). A failed read serves the last answer while it is
+// under credentialStaleTTL old, and isn't retried within credentialErrorBackoff.
+func cachedCredentialLive(eu int64, dbToken string) (bool, error) {
+	key := credentialKey{eu: eu, fp: sha256.Sum256([]byte(dbToken))}
 	now := timeNow()
-	if v, ok := credentialCache.Load(key); ok {
-		if a := v.(credentialAnswer); now.Sub(a.at) < credentialCacheTTL {
-			return a.live, nil
-		}
+	credentialMu.Lock()
+	a, known := credentialCache[key]
+	if known && !a.at.IsZero() && now.Sub(a.at) < credentialCacheTTL {
+		credentialMu.Unlock()
+		return a.live, nil
 	}
-	live, err := credentialTokenLive(dbToken)
+	if known && !a.failedAt.IsZero() && now.Sub(a.failedAt) < credentialErrorBackoff {
+		credentialMu.Unlock()
+		return staleOr(a, now)
+	}
+	if f, ok := credentialFlights[key]; ok {
+		credentialMu.Unlock()
+		<-f.done
+		return f.live, f.err
+	}
+	f := &credentialFlight{done: make(chan struct{})}
+	credentialFlights[key] = f
+	credentialMu.Unlock()
+
+	live, err := credentialTokenLive(eu, dbToken)
+
+	credentialMu.Lock()
+	delete(credentialFlights, key)
+	prev := credentialCache[key]
 	if err != nil {
-		return false, err
+		prev.failedAt, prev.err = now, err
+		credentialCache[key] = prev
+		f.live, f.err = staleOr(prev, now)
+	} else {
+		credentialCache[key] = credentialAnswer{live: live, at: now}
+		f.live, f.err = live, nil
 	}
-	credentialCache.Store(key, credentialAnswer{live: live, at: now})
-	return live, nil
+	credentialMu.Unlock()
+	close(f.done)
+	return f.live, f.err
 }
 
-func resetCredentialCacheForTest() { credentialCache = sync.Map{} }
+// staleOr: the last answer if it is under credentialStaleTTL old, else the failed read's error.
+func staleOr(a credentialAnswer, now time.Time) (bool, error) {
+	if !a.at.IsZero() && now.Sub(a.at) < credentialStaleTTL {
+		return a.live, nil
+	}
+	return false, a.err
+}
+
+func resetCredentialCacheForTest() {
+	credentialMu.Lock()
+	defer credentialMu.Unlock()
+	credentialCache = map[credentialKey]credentialAnswer{}
+	credentialFlights = map[credentialKey]*credentialFlight{}
+	credentialLogs = map[string]*credentialLogCount{}
+}
 
 // ResetCredentialCacheForTest forgets every cached credential answer (integration tests).
 func ResetCredentialCacheForTest() { resetCredentialCacheForTest() }
 
-// errorClass names a failed read without its message: a MySQL error by number, else the type.
+type credentialLogCount struct {
+	last       time.Time
+	suppressed int
+}
+
+var credentialLogs = map[string]*credentialLogCount{}
+
+// credentialLog writes "jwt <outcome>: eu=<id> kind=<kind>" at most once per credential, kind and
+// outcome per credentialLogWindow, carrying how many were held back since the last line.
+func credentialLog(eu int64, kind, outcome string) {
+	key := fmt.Sprintf("%d|%s|%s", eu, kind, outcome)
+	now := timeNow()
+	credentialMu.Lock()
+	c := credentialLogs[key]
+	if c == nil {
+		c = &credentialLogCount{}
+		credentialLogs[key] = c
+	}
+	if !c.last.IsZero() && now.Sub(c.last) < credentialLogWindow {
+		c.suppressed++
+		credentialMu.Unlock()
+		return
+	}
+	held := c.suppressed
+	c.last, c.suppressed = now, 0
+	credentialMu.Unlock()
+	if held > 0 {
+		logs.Warn("jwt %s: eu=%d kind=%s (and %d more since the last line)", outcome, eu, kind, held)
+		return
+	}
+	logs.Warn("jwt %s: eu=%d kind=%s", outcome, eu, kind)
+}
+
+// errorClass names a failed read without its message: a MySQL error by number, a recovered panic as
+// such, else the type.
 func errorClass(err error) string {
 	var me *mysql.MySQLError
-	if errors.As(err, &me) {
+	switch {
+	case errors.As(err, &me):
 		return fmt.Sprintf("mysql error %d", me.Number)
+	case errors.Is(err, errCredentialReadPanicked):
+		return "panic"
 	}
 	return fmt.Sprintf("%T", err)
 }
