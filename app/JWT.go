@@ -13,6 +13,7 @@ import(
     "strconv"
     "strings"
     "sync"
+    "testing"
     "time"
 
     "github.com/go-sql-driver/mysql"
@@ -484,9 +485,10 @@ func cachedCredentialLive(eu int64, dbToken string) (bool, error) {
 	}
 	f := &credentialFlight{done: make(chan struct{})}
 	credentialFlights[key] = f
+	read := credentialTokenLive // under the lock: SetCredentialLookupForTest swaps it (qa-1 on #13)
 	credentialMu.Unlock()
 
-	live, err := credentialTokenLive(eu, dbToken)
+	live, err := read(eu, dbToken)
 
 	credentialMu.Lock()
 	delete(credentialFlights, key)
@@ -526,8 +528,11 @@ func ResetCredentialCacheForTest() { resetCredentialCacheForTest() }
 // SetCredentialLookupForTest replaces the credential read (and forgets the cache) until the returned
 // restore is called. For a service's unit tests that put integrator JWTs through ParseJWT with no
 // database (positions-api's anonymous-write tests): without it the read fails, and an integrator's
-// token is answered as unavailable. Never call it outside a test.
+// token is answered as unavailable. It panics outside `go test` (qa-1 on #13), whatever repo calls it.
 func SetCredentialLookupForTest(f func(eu int64, dbToken string) (bool, error)) (restore func()) {
+	if !testing.Testing() {
+		panic("app.SetCredentialLookupForTest called outside a test")
+	}
 	credentialMu.Lock()
 	prev := credentialTokenLive
 	credentialTokenLive = f

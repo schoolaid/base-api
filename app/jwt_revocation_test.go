@@ -387,3 +387,34 @@ func TestSetCredentialLookupForTest(t *testing.T) {
 		t.Error("restore didn't put the previous lookup back")
 	}
 }
+
+// qa-1 on #13: the hook swaps the read under credentialMu, and the single-flight reads it under the
+// same lock, so parses running while a test swaps the read are race-free (run with -race).
+func TestSwappingTheLookupWhileParsingIsRaceFree(t *testing.T) {
+	f := &fakeCredentials{live: map[string]bool{"42|db-token-live": true}}
+	withCredentials(t, f)
+	jwt := mint(t, "db-token-live", KindExternalUser)
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					parseWith(jwt)
+				}
+			}
+		}()
+	}
+	// Each swap forgets the cache, so the parses keep missing and reading the lookup.
+	for i := 0; i < 3000; i++ {
+		restore := SetCredentialLookupForTest(func(int64, string) (bool, error) { return true, nil })
+		restore()
+	}
+	close(stop)
+	wg.Wait()
+}
