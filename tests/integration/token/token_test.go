@@ -248,7 +248,9 @@ func TestADisabledCredentialIsRefusedWithoutAnAlert(t *testing.T) {
 }
 
 // Until step 1e a blank plain text still disables a credential, whatever its hash (as before 1a,
-// and as external-api): support's hand-disable keeps working. Logged, not alerted.
+// and as external-api): support's hand-disable keeps working. Logged and alerted (blank_plain_text,
+// once an hour): after step 1e the same refusal means a pod without TOKEN_LOGIN_HASH_ONLY, which
+// would otherwise refuse every login silently.
 func TestBeforeStep1eABlankPlainTextStillDisables(t *testing.T) {
 	alerts := models.CaptureHashRefusalAlertsForTest()
 	defer alerts.Restore()
@@ -260,8 +262,8 @@ func TestBeforeStep1eABlankPlainTextStillDisables(t *testing.T) {
 		if !logged(t, refusedLine(id, "blank plain text (disabled)")) {
 			t.Error("the refusal was not logged")
 		}
-		if alerts.Contains(fmt.Sprintf("external_user=%d ", id)) {
-			t.Error("a hand-disable was alerted")
+		if !alerts.Contains(fmt.Sprintf("(external_user=%d app=base_api reason=blank_plain_text ", id)) {
+			t.Error("a hash refused by a blank plain text was not alerted")
 		}
 	}
 }
@@ -742,6 +744,17 @@ func TestOneSourceAskingForManyUsersIsAlerted(t *testing.T) {
 	}
 }
 
+// loginRecorder is a login's whole response.
+func loginRecorder(t *testing.T, username, password string) *httptest.ResponseRecorder {
+	t.Helper()
+	form := url.Values{"username": {username}, "password": {password}}
+	r := httptest.NewRequest("POST", "/token", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	beego.BeeApp.Handlers.ServeHTTP(w, r)
+	return w
+}
+
 // loginStatus is a login's HTTP status and envelope.
 func loginStatus(t *testing.T, username, password string) (int, envelope) {
 	t.Helper()
@@ -784,11 +797,12 @@ func TestAFullBcryptQueueAnswersBusyInsteadOfWaiting(t *testing.T) {
 			t.Fatalf("%s still waiting after 5s with every slot taken: the wait is not bounded", what)
 		}
 	}
-	var code int
+	var w *httptest.ResponseRecorder
+	within("a cold login", func() { w = loginRecorder(t, cold, "Cold-pw") })
 	var e envelope
-	within("a cold login", func() { code, e = loginStatus(t, cold, "Cold-pw") })
-	if code != 503 || e.Success != 0 || e.Message != "busy" {
-		t.Errorf("cold login with every slot taken: %d %+v, want 503 busy", code, e)
+	_ = json.Unmarshal(w.Body.Bytes(), &e)
+	if w.Code != 503 || e.Success != 0 || e.Message != "busy" || w.Header().Get("Retry-After") == "" {
+		t.Errorf("cold login with every slot taken: %d %+v Retry-After %q, want 503 busy with Retry-After", w.Code, e, w.Header().Get("Retry-After"))
 	}
 	var unknownCode int
 	within("an unknown username", func() { unknownCode, _ = loginStatus(t, "nobody-at-all", "x") })
@@ -898,5 +912,25 @@ func TestEveryRefusalOfAKnownUsernameSpendsABcrypt(t *testing.T) {
 	_, unusable := credential(t, "Oracle-garbage-pw", &garbage)
 	if n := dummy(func() { login(t, unusable, "Oracle-garbage-pw") }); n != 1 {
 		t.Errorf("an unusable hash: %d dummy bcrypts, want 1", n)
+	}
+}
+
+// As external-api #66: a reset (a new token) between the lookup and the plain-text check refuses
+// the login without a false plain_text_differs alert.
+func TestAResetDuringTheLoginIsRefusedWithoutADriftAlert(t *testing.T) {
+	alerts := models.CaptureHashRefusalAlertsForTest()
+	defer alerts.Restore()
+	id, user := credential(t, "Race-pw", bcryptOf(t, "Race-pw"))
+	defer models.SetBeforePlainTextCheckForTest(func() {
+		run(t, "UPDATE external_user SET password = ?, password_hash = ?, token = ? WHERE id = ?", "Race-new-pw", *bcryptOf(t, "Race-new-pw"), fmt.Sprintf("tok-after-reset-%d", id), id)
+	})()
+	if e := login(t, user, "Race-pw"); !refusedAsToday(e) {
+		t.Fatalf("a login that straddled a reset: %+v, want refused", e)
+	}
+	if !logged(t, refusedLine(id, "credential changed meanwhile")) {
+		t.Error("not logged as a credential changed meanwhile")
+	}
+	if alerts.Contains(fmt.Sprintf("external_user=%d ", id)) {
+		t.Error("a reset race was alerted as drift")
 	}
 }

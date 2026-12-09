@@ -31,6 +31,7 @@ func (c *AuthController) Post() {
 
     if errors.Is(err, models.ErrLoginBusy) {
         // every bcrypt slot busy (a flood): try again shortly, not "wrong password"
+        c.Ctx.Output.Header("Retry-After", "1")
         c.Ctx.Output.SetStatus(503)
         response.Message = "busy";
     } else if err != nil || !ok {

@@ -54,7 +54,6 @@ import (
 //
 // ok is false for a wrong or unknown username or password; err is a failed read or ErrLoginBusy.
 func MatchTokenLogin(username, password, from, src, client string, claimedUser int64) (id int64, token string, ok bool, err error) {
-	logModeOnce.Do(func() { logs.Info("token login mode: %s", loginMode()) })
 	// bcrypt reads only 72 bytes: a longer password would match any string sharing its first 72.
 	if len(password) > maxPasswordBytes || len(username) > maxUsernameBytes {
 		return 0, "", false, nil
@@ -117,15 +116,21 @@ func MatchTokenLogin(username, password, from, src, client string, claimedUser i
 		return 0, "", false, nil
 	}
 	if !hashOnly() {
-		agrees, why, err := plainTextAgrees(o, row.Id, password)
+		beforePlainTextCheck()
+		agrees, why, err := plainTextAgrees(o, row.Id, row.Token, password)
 		if err != nil {
 			logs.Warn("token login refused: external_user=%d app=%s: plain text not read: %s (%s)", row.Id, app, errorClass(err), where)
 			return 0, "", false, err
 		}
 		if !agrees {
 			refusalLine(row.Id, "token login refused: external_user=%d app=%s: %s (%s)", row.Id, app, why, where)
-			if why == "plain text differs" {
+			switch why {
+			case whyDiffers:
 				alert(row.Id, "plain_text_differs", fmt.Sprintf("token login refused: the hash accepted a password the plain text no longer holds (external_user=%d app=%s reason=plain_text_differs %s)", row.Id, app, where))
+			case whyBlank:
+				// Before step 1e: support's hand-disable. After it: this pod is missing
+				// TOKEN_LOGIN_HASH_ONLY and refuses every login, so it must be loud (as external-api #66).
+				alert(row.Id, "blank_plain_text", fmt.Sprintf("token login refused: a blank plain text disabled a credential with a hash; after step 1e this means %s is missing on this pod (external_user=%d app=%s reason=blank_plain_text %s)", hashOnlyEnv, row.Id, app, where))
 			}
 			return 0, "", false, nil
 		}
@@ -173,6 +178,10 @@ func parseHashOnly(v string) (on, valid bool) {
 	return false, false
 }
 
+// LogLoginMode writes the mode line. The /token route's registration (routers' init) calls it, so
+// every service logs its mode at start-up and step 1e can check every pod before the UPDATE.
+func LogLoginMode() { logs.Info("token login mode: %s", loginMode()) }
+
 func loginMode() string {
 	if hashOnly() {
 		return "hash_only (" + hashOnlyEnv + " set)"
@@ -180,15 +189,23 @@ func loginMode() string {
 	return "hash_and_plain_text (until step 1e sets " + hashOnlyEnv + ")"
 }
 
+const (
+	whyBlank   = "blank plain text (disabled)"
+	whyDiffers = "plain text differs"
+)
+
 // plainTextAgrees: until step 1e, the stored plain text must hold exactly the accepted password.
-// A blank one is a disable (as before 1a, and as external-api). A missing column (1054, dropped
-// after 1e) agrees: there is nothing left to disagree.
-func plainTextAgrees(o orm.Ormer, id int64, password string) (bool, string, error) {
+// A blank (or NULL) one is a disable (as before 1a, and as external-api). A credential whose token
+// changed since the lookup was reset or disabled in between: refused without a drift alert (as
+// external-api #66). A missing column (1054, dropped after 1e) agrees: there is nothing left to
+// disagree.
+func plainTextAgrees(o orm.Ormer, id int64, dbToken, password string) (bool, string, error) {
 	var r []struct {
-		Blank bool
-		Same  bool
+		Blank     bool
+		Same      bool
+		SameToken bool
 	}
-	_, err := o.Raw("SELECT password = '' AS blank, BINARY password = BINARY ? AS same FROM external_user WHERE id = ?", password, id).QueryRows(&r)
+	_, err := o.Raw("SELECT COALESCE(password, '') = '' AS blank, BINARY password = BINARY ? AS same, BINARY token = BINARY ? AS same_token FROM external_user WHERE id = ?", password, dbToken, id).QueryRows(&r)
 	if err != nil {
 		var me *mysql.MySQLError
 		if errors.As(err, &me) && me.Number == 1054 {
@@ -199,10 +216,12 @@ func plainTextAgrees(o orm.Ormer, id int64, password string) (bool, string, erro
 	switch {
 	case len(r) != 1:
 		return false, "credential gone", nil
+	case !r[0].SameToken:
+		return false, "credential changed meanwhile", nil
 	case r[0].Blank:
-		return false, "blank plain text (disabled)", nil
+		return false, whyBlank, nil
 	case !r[0].Same:
-		return false, "plain text differs", nil
+		return false, whyDiffers, nil
 	}
 	return true, "", nil
 }
@@ -327,8 +346,6 @@ var (
 	maxBcryptWaiters = 16 * cap(bcryptSlots)
 	bcryptWait       = 2 * time.Second
 	bcryptWaiters    int64
-
-	logModeOnce sync.Once
 
 	hashRefusalAlert  = func(message, reason string) { sendAlert(message, reason) }
 	hashRefusalBudget = &alertBudget{window: 10 * time.Minute, max: 10}
@@ -478,6 +495,16 @@ func HoldBcryptSlotsForTest() (release func()) {
 			<-bcryptSlots
 		}
 	}
+}
+
+// beforePlainTextCheck runs between the lookup and the plain-text check (tests: a reset lands there).
+var beforePlainTextCheck = func() {}
+
+// SetBeforePlainTextCheckForTest runs f between the lookup and the plain-text check until restore.
+func SetBeforePlainTextCheckForTest(f func()) (restore func()) {
+	prev := beforePlainTextCheck
+	beforePlainTextCheck = f
+	return func() { beforePlainTextCheck = prev }
 }
 
 // SetHashOnlyForTest flips step 1e's switch until the returned restore is called.
