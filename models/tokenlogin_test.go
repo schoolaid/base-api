@@ -2,10 +2,16 @@ package models
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/beego/beego/v2/core/logs"
 )
 
 func TestAlertBudgetResetsAtTheWindowAndCountsTheRest(t *testing.T) {
@@ -131,5 +137,37 @@ func TestTheHashOnlySwitchTakesOnlyATrueValue(t *testing.T) {
 		if got := hashOnly(); got != c.on {
 			t.Errorf("%s=%q: hashOnly()=%v, want %v", hashOnlyEnv, c.v, got, c.on)
 		}
+	}
+}
+
+// qa-1's nit on #10: the Warn for a switch value that isn't a true one, and the mode line every
+// service writes at start-up (routers' init), are asserted, not assumed.
+func TestTheModeLineAndTheInvalidSwitchWarn(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "mode.log")
+	if err := logs.SetLogger(logs.AdapterFile, fmt.Sprintf(`{"filename":%q,"level":7}`, file)); err != nil {
+		t.Fatal(err)
+	}
+	defer logs.Reset()
+	read := func() string { logs.GetBeeLogger().Flush(); b, _ := os.ReadFile(file); return string(b) }
+
+	t.Setenv(hashOnlyEnv, "1")
+	LogLoginMode()
+	if !strings.Contains(read(), "token login mode: hash_only") {
+		t.Error("no hash_only mode line")
+	}
+	t.Setenv(hashOnlyEnv, "")
+	LogLoginMode()
+	if !strings.Contains(read(), "token login mode: hash_and_plain_text") {
+		t.Error("no default mode line")
+	}
+
+	hashOnlyWarnOnce = sync.Once{}
+	t.Setenv(hashOnlyEnv, "enabled")
+	if hashOnly() {
+		t.Error("an invalid value turned hash-only on")
+	}
+	if !strings.Contains(read(), "TOKEN_LOGIN_HASH_ONLY has a value that is not a true one") {
+		t.Error("no Warn for a value that is not a true one")
 	}
 }
