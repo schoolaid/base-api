@@ -52,6 +52,13 @@ usable for that window: step 2 is what completes the rotation.
 |---|---|---|
 | `LEGACY_SESSION_TELEMETRY` | For `/token` logins that name an account: any non-empty value counts, per minute and by app build, how many of those accounts already have a live refresh credential (`legacy session telemetry: …`, counts only). It changes no answer. Set it only where `app_refresh_token` is readable. | unset: nothing read |
 
+## A service's own say on an account
+
+`controllers.AccountSessionCheck`, when a service sets it before starting, is asked before `POST /token`
+gives the apps' credential a session for a named account. `false` answers success 0 with
+`account_refused` and no token. Unset (the default), nothing changes; a check that panics refuses
+nobody.
+
 ## Tests
 
 ```sh

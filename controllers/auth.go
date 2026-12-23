@@ -45,19 +45,29 @@ func (c *AuthController) Post() {
         if credentialID == app.AppCredentialID() {
             kind = app.KindAppUser
         }
-        tokenString, exp, mintErr := app.NewKindAuthToken(dbToken, user_id, kind, credentialID, time.Now())
+        // The service's own say on the named account, before anything is signed (accountsession.go).
+        allowed := kind != app.KindAppUser || accountMayGetSession(user_id, client)
+        tokenString, exp, mintErr := "", int64(0), error(nil)
+        if allowed {
+            tokenString, exp, mintErr = app.NewKindAuthToken(dbToken, user_id, kind, credentialID, time.Now())
+        }
         if mintErr == nil {
-            // counts and alerts on sessions asked for a user (models/tokensessions.go)
+            // counts and alerts on sessions asked for a user (models/tokensessions.go), refused ones too
             models.NoteTokenSession(kind == app.KindAppUser, credentialID, user_id, models.TokenSourcePrefixTag(c.Ctx.Request), client, time.Now())
             // LEGACY_SESSION_TELEMETRY (models/legacysessions.go): counts only
             if kind == app.KindAppUser && user_id > 0 && models.LegacySessionTelemetryOn() {
                 models.NoteLegacySessionLogin(user_id, client, time.Now())
             }
         }
-        var responseUser *app.Auth = new(app.Auth);
-        responseUser.Token = tokenString;
-        responseUser.Expire_at = exp;
-        response.Data  = responseUser;
+        if allowed {
+            var responseUser *app.Auth = new(app.Auth);
+            responseUser.Token = tokenString;
+            responseUser.Expire_at = exp;
+            response.Data  = responseUser;
+        } else {
+            response.Success = 0;
+            response.Message = MsgAccountRefused;
+        }
     }
 
     c.Data["json"] = response;
