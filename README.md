@@ -50,7 +50,7 @@ usable for that window: step 2 is what completes the rotation.
 
 | variable | meaning | default |
 |---|---|---|
-| `LEGACY_SESSION_TELEMETRY` | For `/token` logins that name an account: any non-empty value counts, per minute and by app build, how many of those accounts already have a live refresh credential (`legacy session telemetry: …`, counts only). It changes no answer. Set it only where `app_refresh_token` is readable. | unset: nothing read |
+| `LEGACY_SESSION_TELEMETRY` | For `/token` logins that name an account: any non-empty value counts, per minute and by app build, how many of those accounts already have a live refresh credential (`legacy session telemetry: …`, counts only). It changes no answer, and no login waits for it: the read runs in the background, at most 4 at once, and a login past those counts as `lookup_failed`. Set it only where `app_refresh_token` is readable. | unset: nothing read |
 
 ## A service's own say on an account
 

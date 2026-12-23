@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -82,5 +83,85 @@ func TestLegacySessionsBoundTheClients(t *testing.T) {
 	NoteLegacySessionLogin(99, "pre-header", t0.Add(legacySessionWindow))
 	if !strings.Contains((*lines)[0], "other:5") {
 		t.Fatalf("no 'other' bucket: %q", (*lines)[0])
+	}
+}
+
+// realLegacySessionGo is what production runs the lookups with; the other tests replace it.
+var realLegacySessionGo = legacySessionGo
+
+// With the real goroutines: a locked table holds the lookups, never the login.
+func TestALoginNeverWaitsForItsLegacySessionLookup(t *testing.T) {
+	lines := captureLegacySessions(t, nil, false)
+	legacySessionGo = realLegacySessionGo
+	if cap(legacySessionSlots) != 4 {
+		t.Fatalf("%d lookups at once, the README says 4", cap(legacySessionSlots))
+	}
+	locked, reading := make(chan struct{}), make(chan struct{}, 100)
+	unlock := sync.OnceFunc(func() { close(locked) })
+	defer unlock()
+	hasLiveRefresh = func(int64) (bool, error) { reading <- struct{}{}; <-locked; return true, nil }
+	t0 := time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)
+
+	answered := make(chan struct{})
+	go func() {
+		for i := 0; i < cap(legacySessionSlots)+3; i++ {
+			NoteLegacySessionLogin(4242, "pre-header", t0)
+		}
+		close(answered)
+	}()
+	select {
+	case <-answered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the logins waited for the locked table")
+	}
+	for i := 0; i < cap(legacySessionSlots); i++ {
+		select {
+		case <-reading:
+		case <-time.After(5 * time.Second):
+			t.Fatal("fewer lookups than slots")
+		}
+	}
+	if len(reading) != 0 {
+		t.Fatal("more lookups at once than slots")
+	}
+	unlock()
+	waitForLegacyLookups(t)
+	NoteLegacySessionLogin(4242, "pre-header", t0.Add(legacySessionWindow))
+	waitForLegacyLookups(t)
+	want := fmt.Sprintf("with_refresh=%d without_refresh=0 lookup_failed=3 ", cap(legacySessionSlots))
+	if len(*lines) != 1 || !strings.Contains((*lines)[0], want) {
+		t.Fatalf("lines %q, want %q", *lines, want)
+	}
+}
+
+// waitForLegacyLookups returns once every lookup has given its slot back.
+func waitForLegacyLookups(t *testing.T) {
+	t.Helper()
+	for i := 0; i < cap(legacySessionSlots); i++ {
+		select {
+		case legacySessionSlots <- struct{}{}:
+		case <-time.After(5 * time.Second):
+			t.Fatal("a slot was not given back")
+		}
+	}
+	for i := 0; i < cap(legacySessionSlots); i++ {
+		<-legacySessionSlots
+	}
+}
+
+func TestALegacyLookupThatPanicsStopsNothingAndIsCounted(t *testing.T) {
+	lines := captureLegacySessions(t, nil, false)
+	hasLiveRefresh = func(int64) (bool, error) { panic("the driver") }
+	t0 := time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)
+	for i := 0; i < cap(legacySessionSlots)+1; i++ {
+		NoteLegacySessionLogin(4242, "pre-header", t0)
+	}
+	if len(legacySessionSlots) != 0 {
+		t.Fatal("a slot was not given back")
+	}
+	NoteLegacySessionLogin(4242, "pre-header", t0.Add(legacySessionWindow))
+	want := fmt.Sprintf("with_refresh=0 without_refresh=0 lookup_failed=%d ", cap(legacySessionSlots)+1)
+	if len(*lines) != 1 || !strings.Contains((*lines)[0], want) {
+		t.Fatalf("lines %q, want %q", *lines, want)
 	}
 }
