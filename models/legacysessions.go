@@ -58,7 +58,8 @@ type legacySessionStats struct {
 var legacyStats = &legacySessionStats{hasByClient: map[string]int{}, noByClient: map[string]int{}}
 
 // legacySessionSlots bounds the lookups running at once: with the table locked, more would take the
-// connections the logins need.
+// connections the logins need. A lookup has no deadline on purpose: the server keeps a query that waits
+// for a lock after its client has given up, so giving up and asking again would pile them up there.
 var legacySessionSlots = make(chan struct{}, 4)
 
 // legacySessionGo runs a lookup; a variable so tests can run it before the answer.
