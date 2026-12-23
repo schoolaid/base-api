@@ -17,9 +17,12 @@ import (
 // app build. Measures only; it changes no answer.
 //
 //	unset  nothing read, nothing logged
-//	set    one indexed read per such login, and a summary line per window, counts only:
+//	set    one indexed read per such login, in the background, and a summary line per window,
+//	       counts only:
 //	       legacy session telemetry: window=<s> with_refresh=<n> without_refresh=<n>
 //	       lookup_failed=<n> with_refresh_by_client=<client:n,…> without_refresh_by_client=<…>
+//
+// lookup_failed also holds the logins counted without a read: every lookup slot was taken.
 //
 // Set it only where app_refresh_token is readable. Nothing here logs an account id, an address
 // or a token.
@@ -54,16 +57,45 @@ type legacySessionStats struct {
 
 var legacyStats = &legacySessionStats{hasByClient: map[string]int{}, noByClient: map[string]int{}}
 
-// NoteLegacySessionLogin counts one legacy-session login for userID, by app build client. Call it
-// only when LegacySessionTelemetryOn and userID > 0.
+// legacySessionSlots bounds the lookups running at once: with the table locked, more would take the
+// connections the logins need.
+var legacySessionSlots = make(chan struct{}, 4)
+
+// legacySessionGo runs a lookup; a variable so tests can run it before the answer.
+var legacySessionGo = func(lookup func()) { go lookup() }
+
+// NoteLegacySessionLogin counts one legacy-session login for userID, by app build client. The lookup
+// runs in the background: a locked table must not hold the login. Call it only when
+// LegacySessionTelemetryOn and userID > 0.
 func NoteLegacySessionLogin(userID int64, client string, now time.Time) {
-	has, err := hasLiveRefresh(userID)
-	if err != nil {
-		logs.Warn("legacy session telemetry: refresh lookup failed: %v", err)
+	stats := legacyStats
+	count := func(has, failed bool) {
+		if line := stats.note(has, failed, client, now); line != "" {
+			legacySessionInfo("%s", line)
+		}
 	}
-	if line := legacyStats.note(has, err != nil, client, now); line != "" {
-		legacySessionInfo("%s", line)
+	select {
+	case legacySessionSlots <- struct{}{}:
+	default:
+		count(false, true)
+		return
 	}
+	legacySessionGo(func() {
+		has, failed := false, true
+		defer func() {
+			if p := recover(); p != nil { // nothing recovers a goroutine outside a request: the process would stop
+				logs.Warn("legacy session telemetry: refresh lookup panicked (%T)", p)
+			}
+			count(has, failed)
+			<-legacySessionSlots
+		}()
+		live, err := hasLiveRefresh(userID)
+		if err != nil {
+			logs.Warn("legacy session telemetry: refresh lookup failed: %v", err)
+			return
+		}
+		has, failed = live, false
+	})
 }
 
 func (s *legacySessionStats) note(has, failed bool, client string, now time.Time) (line string) {
@@ -117,13 +149,15 @@ func (s *legacySessionStats) flush(now time.Time) string {
 	return line
 }
 
-// ResetLegacySessionsForTest forgets the window and replaces the lookup and the sink (tests only).
+// ResetLegacySessionsForTest forgets the window, replaces the lookup and the sink, and runs each
+// lookup before NoteLegacySessionLogin returns (tests only).
 func ResetLegacySessionsForTest(lookup func(int64) (bool, error), sink func(string, ...interface{})) (restore func()) {
-	pl, ps := hasLiveRefresh, legacySessionInfo
+	pl, ps, pg := hasLiveRefresh, legacySessionInfo, legacySessionGo
 	hasLiveRefresh, legacySessionInfo = lookup, sink
+	legacySessionGo = func(lookup func()) { lookup() }
 	legacyStats = &legacySessionStats{hasByClient: map[string]int{}, noByClient: map[string]int{}}
 	return func() {
-		hasLiveRefresh, legacySessionInfo = pl, ps
+		hasLiveRefresh, legacySessionInfo, legacySessionGo = pl, ps, pg
 		legacyStats = &legacySessionStats{hasByClient: map[string]int{}, noByClient: map[string]int{}}
 	}
 }
